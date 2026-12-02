@@ -1,0 +1,11 @@
+node_modules
+dist
+src/contacts.local.json
+
+.env*.local
+*.tsbuildinfo
+
+.env
+.env.*
+*.xlsx
+*.pdf
