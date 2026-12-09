@@ -9,6 +9,73 @@ import { openJobs } from '../server/telegram/jobs.mjs'
 import { openTestDialog, operatorIdentity } from '../server/telegram/conversation.mjs'
 import { createTestSession } from '../server/telegram/session.mjs'
 import { createAccountPairing, registerPairedAccount } from '../server/telegram/pairing.mjs'
+import { telegramTestPlugin } from '../server/telegram/vite-plugin.mjs'
+
+for (const [configure, stop] of [['configureServer', 'closeServer'], ['configurePreviewServer', 'closePreviewServer']]) {
+  test(stop + ' waits for all twelve accounts to finish saving', async () => {
+    const saves = []
+    const plugin = telegramTestPlugin({}, () => ({
+      snapshot: () => ({}),
+      close: () => new Promise(resolve => saves.push(resolve)),
+    }))
+    let handle
+    plugin[configure]({ middlewares: { use(handler) { handle = handler } } })
+    for (let account = 1; account <= 12; account++) {
+      await handle({ method: 'GET', url: '/api/telegram-test?account=test' + account, headers: { host: 'localhost:5186' } },
+        { setHeader() {}, end() {} })
+    }
+    let finished = false
+    const stopping = plugin[stop]().then(() => { finished = true })
+    assert.equal(saves.length, 12)
+    for (const save of saves.slice(1)) save()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(finished, false)
+    saves[0]()
+    await stopping
+    assert.equal(finished, true)
+  })
+}
+
+test('shutdown during startup waits for the newly created Telegram client to close', async () => {
+  const client = fakeDriver()
+  let open, saved
+  const session = createTestSession({ ready: true }, undefined, undefined, undefined, undefined,
+    () => new Promise(resolve => { open = () => resolve({ client }) }))
+  client.close = () => new Promise(resolve => { saved = resolve })
+  const starting = session.connect()
+  await new Promise(resolve => setImmediate(resolve))
+  let finished = false
+  const stopping = session.close().then(() => { finished = true })
+  open()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false)
+  saved()
+  await Promise.all([starting, stopping])
+  assert.equal(finished, true)
+})
+
+test('shutdown waits for a replaced account even after its QR dialog has closed', async () => {
+  let saved
+  const previous = { verifiedUserId: () => undefined, close: () => new Promise(resolve => { saved = resolve }) }
+  const sessions = new Map([['original', previous]])
+  let scan
+  const pairing = createAccountPairing((key, verified) => {
+    const config = { sessionKey: key }
+    scan = () => verified(config, { id: 123, label: 'Test' })
+    return { connect: async () => {}, loginState: () => ({ phase: 'qr' }) }
+  }, (config, session, user) => registerPairedAccount({ findAccount: () => 'original', saveIdentity() {} },
+    sessions, () => ({}), config, session, user), async () => {})
+  const id = randomUUID()
+  await pairing.handle({ id, action: 'start' })
+  scan()
+  await pairing.handle({ id, action: 'cancel' })
+  let finished = false
+  const stopping = pairing.close().then(() => { finished = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false)
+  saved()
+  await stopping
+})
 
 function fakeDriver() {
   const client = new EventEmitter()
@@ -55,6 +122,78 @@ async function until(fn) {
   }
   assert.fail('Timed out waiting for login state')
 }
+
+test('twelve saved accounts recover independently and wait for login when Telegram requires it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  const accounts = Array.from({ length: 12 }, (_, index) => {
+    const id = 100 + index
+    const clients = []
+    const session = createTestSession({ ready: true, account: 'user' + id, accountId: id, emptyInbox: true },
+      undefined, undefined, undefined, undefined, async () => {
+        const client = fakeDriver()
+        client.scan({ id }, index === 1 && clients.length > 0)
+        clients.push(client)
+        return { client }
+      })
+    return { clients, session }
+  })
+  t.after(() => Promise.all(accounts.map(({ session }) => session.close())))
+  await Promise.all(accounts.map(({ session }) => session.connect()))
+  assert.ok(accounts.every(({ session }) => session.isReady()))
+  for (const { clients, session } of accounts.slice(0, 3)) {
+    const [client] = clients
+    client.emit('update', { _: 'updateAuthorizationState', authorization_state: { _: 'authorizationStateClosing' } })
+    assert.equal(session.isReady(), false)
+    assert.equal(session.ownProfile(), undefined)
+    await client.close()
+    client.emit('close')
+    client.emit('update', { _: 'updateAuthorizationState', authorization_state: { _: 'authorizationStateClosed' } })
+  }
+  await accounts[2].session.close()
+  t.mock.timers.tick(2000)
+  await settle()
+  assert.equal(accounts[0].session.isReady(), true)
+  assert.equal(accounts[1].session.loginState().phase, 'password')
+  assert.equal(accounts[2].session.loginState().phase, 'idle')
+  t.mock.timers.tick(120000)
+  await settle()
+  assert.deepEqual(accounts.map(({ clients }) => clients.length), [2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+  assert.ok(accounts.slice(3).every(({ session }) => session.isReady()))
+  await accounts[1].session.password('demo')
+  await settle()
+  assert.equal(accounts[1].session.isReady(), true)
+})
+
+test('a transient failure while reconnecting retries, and an old client cannot invalidate the new session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  const clients = []
+  let attempts = 0
+  const session = createTestSession({ ready: true, accountId: 76, emptyInbox: true }, undefined, undefined,
+    undefined, undefined, async () => {
+      if (++attempts === 2) throw Object.assign(new Error('connect'), { code: 'ECONNRESET' })
+      const client = fakeDriver()
+      client.scan({ id: 76 })
+      clients.push(client)
+      return { client }
+    })
+  t.after(() => session.close())
+  await session.connect()
+  await clients[0].close()
+  clients[0].emit('close')
+  assert.equal(session.isReady(), false)
+  t.mock.timers.tick(2000)
+  await settle()
+  assert.equal(attempts, 2)
+  t.mock.timers.tick(3999)
+  assert.equal(attempts, 2)
+  t.mock.timers.tick(1)
+  await settle()
+  clients[0].emit('close')
+  assert.equal(session.isReady(), true)
+  assert.equal(attempts, 3)
+})
 
 test('QR registration follows the verified user, including 2FA, cancellation and repeat scans', async () => {
   const sessions = new Map(), clients = [], removed = []

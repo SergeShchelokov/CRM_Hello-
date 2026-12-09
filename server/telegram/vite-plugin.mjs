@@ -69,9 +69,12 @@ async function readBody(request) {
   return body
 }
 
-export function telegramTestPlugin(env) {
+export function telegramTestPlugin(env, createSession = createTestSession) {
   const settings = readTelegramSettings(env)
   const workspaceMode = Boolean(env.CRM_TELEGRAM_INBOX_PEER && settings.account)
+  // Vite can configure the replacement before shutting down the old server.
+  const devServers = []
+  let closePreview
   function attach(server) {
     const sessions = new Map()
     const dir = join(process.env.LOCALAPPDATA || homedir(), 'SearchBlogers', 'Workspace')
@@ -81,13 +84,14 @@ export function telegramTestPlugin(env) {
     let nextCatalogRead = 0
     let isBatchAuthor = () => false
     let restoredAccounts = false
+    let stopping = false
     function operatorConfig(name) {
       const identity = jobs?.identityFor(name)
       const config = name === settings.account ? settings : { ...settings, inboxPeer: '', recipient: '', contactName: '', emptyInbox: true }
       return { ...config, emptyInbox: name !== settings.account, account: name, accountId: identity?.user_id, label: identity?.label, sessionKey: identity?.session_key || name }
     }
     function buildSession(config, enroll) {
-      const session = createTestSession(config, () => jobs?.savedDialogs(config.account) ?? [], () => jobs?.chatStatuses(config.account) ?? new Map(),
+      const session = createSession(config, () => jobs?.savedDialogs(config.account) ?? [], () => jobs?.chatStatuses(config.account) ?? new Map(),
         (chatId, messageId, text) => { if (workspaceMode) workspace().recordFirst(config.account, chatId, messageId, text) },
         user => {
           if (config.pairing) return enroll(config, user)
@@ -109,6 +113,7 @@ export function telegramTestPlugin(env) {
       return session
     }
     function sessionFor(name) {
+      if (stopping) throw inputError('CRM завершает работу.')
       if (!sessions.has(name)) sessions.set(name, buildSession(operatorConfig(name)))
       return sessions.get(name)
     }
@@ -118,6 +123,7 @@ export function telegramTestPlugin(env) {
       removePairingFiles,
     )
     function workspace() {
+      if (stopping) throw inputError('CRM завершает работу.')
       if (!workspaceMode) throw inputError('Рабочая область доступна в локальной CRM.')
       if (!jobs) {
         mkdirSync(dir, { recursive: true })
@@ -153,16 +159,12 @@ export function telegramTestPlugin(env) {
       }
       const accounts = data.accounts.map(row => {
         const session = sessions.get(row.name)
-        return { ...row, ready: Boolean(session?.isReady()), profile: session?.ownProfile(), unreadMessages: session?.unreadBatchMessages() ?? 0 }
+        return { ...row, ready: Boolean(session?.isReady()), phase: session?.loginState().phase ?? 'idle',
+          profile: session?.ownProfile(), unreadMessages: session?.unreadBatchMessages() ?? 0 }
       })
       const unreadMessages = accounts.reduce((total, row) => total + row.unreadMessages, 0)
       return { ...data, primary: settings.account, accounts, unreadMessages }
     }
-    server.httpServer?.once('close', () => {
-      clearInterval(timer)
-      if (jobs) jobs.stopDistribution(jobs.summary().distribution?.id)
-      void Promise.allSettled([pairing.close(), ...[...sessions.values()].map(session => session.close())]).then(() => jobs?.close())
-    })
     server.middlewares.use(async (request, response, next) => {
       const route = request.url?.split('?')[0] ?? ''
       if (route !== apiPrefix && !route.startsWith(apiPrefix + '/')) return next()
@@ -335,13 +337,33 @@ export function telegramTestPlugin(env) {
       }
 
       try {
+        if (stopping) return json(response, 503, { error: 'CRM завершает работу.' })
         const result = await action(body)
         return json(response, 200, result ?? session.snapshot())
       } catch (error) {
         return json(response, 400, { error: publicTelegramError(error), sentAttachmentIndexes: error.sentAttachmentIndexes })
       }
     })
+
+    return async function shutdown() {
+      stopping = true
+      clearInterval(timer)
+      if (jobs) jobs.stopDistribution(jobs.summary().distribution?.id)
+      try {
+        const results = await Promise.allSettled([pairing.close(), ...Array.from(sessions.values(), session => session.close())])
+        const failure = results.find(result => result.status === 'rejected')
+        if (failure) throw failure.reason
+      } finally {
+        await jobs?.close()
+      }
+    }
   }
 
-  return { name: 'crm-telegram-test', configureServer: attach, configurePreviewServer: attach }
+  return {
+    name: 'crm-telegram-test',
+    configureServer(server) { devServers.push(attach(server)) },
+    closeServer() { return devServers.shift()?.() },
+    configurePreviewServer(server) { closePreview = attach(server) },
+    closePreviewServer() { return closePreview?.() },
+  }
 }

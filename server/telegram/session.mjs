@@ -140,6 +140,8 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   let accountEmoji
   let dialogs = []
   let starting
+  let retryTimer
+  let retryDelay = 2000
   let authState = ''
   let qrLink = ''
   let qrImage = ''
@@ -149,12 +151,26 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   const pendingIncoming = new Map()
   const confirmations = new Set()
 
+  function cancelRetry() {
+    clearTimeout(retryTimer)
+    retryTimer = undefined
+  }
+
+  function scheduleReconnect() {
+    if (retryTimer || !settings.accountId || settings.pairing) return
+    phase = 'connecting'
+    retryTimer = setTimeout(() => { void startOnce() }, retryDelay)
+    retryTimer.unref?.()
+    retryDelay = Math.min(retryDelay * 2, 60000)
+  }
+
   function fail(error) {
     verifiedId = undefined
     self = undefined
     opening.clear()
     qrImage = ''
     if (error?.code === 'UNEXPECTED_ACCOUNT') {
+      cancelRetry()
       phase = 'wrong-account'
       errorText = error.message
       return
@@ -162,34 +178,41 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     phase = 'error'
     dialogs = []
     errorText = publicTelegramError(error)
+    if (['ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH', 'EAI_AGAIN', 'EBUSY'].includes(error?.code)
+      || (error?.code >= 500 && error?.code < 600) || /can't lock file|database is locked/i.test(error?.message)) {
+      scheduleReconnect()
+    }
   }
 
   async function authorize(client, state) {
-    if (state._ === 'authorizationStateWaitOtherDeviceConfirmation') {
-      if (qrLink === state.link) return
-      qrLink = state.link
-      const image = await QRCode.toDataURL(state.link, { width: 248, margin: 2 })
-      if (qrLink === state.link && driver?.client === client) {
-        qrImage = image
-        phase = 'qr'
-      }
-      return
-    }
-
-    if (authState === state._) return
+    if (authState === state._ && (state._ !== 'authorizationStateWaitOtherDeviceConfirmation' || qrLink === state.link)) return
     authState = state._
     qrLink = ''
     qrImage = ''
     if (state._ !== 'authorizationStateReady') { dialogs = []; verifiedId = undefined; self = undefined; opening.clear() }
     switch (state._) {
+      case 'authorizationStateWaitOtherDeviceConfirmation': {
+        cancelRetry()
+        phase = 'connecting'
+        qrLink = state.link
+        const image = await QRCode.toDataURL(state.link, { width: 248, margin: 2 })
+        if (qrLink === state.link && driver?.client === client) {
+          qrImage = image
+          phase = 'qr'
+        }
+        break
+      }
       case 'authorizationStateWaitPhoneNumber':
+        cancelRetry()
         phase = 'connecting'
         await client.invoke({ _: 'requestQrCodeAuthentication', other_user_ids: [] })
         break
       case 'authorizationStateWaitPassword':
+        cancelRetry()
         phase = 'password'
         break
       case 'authorizationStateReady': {
+        phase = 'connecting'
         const opened = []
         let partialInbox = false
         const me = await client.invoke({ _: 'getMe' })
@@ -239,6 +262,8 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
           }
         }))
         if (driver?.client !== client || authState !== state._) return
+        cancelRetry()
+        retryDelay = 2000
         phase = 'ready'
         errorText = partialInbox ? 'Telegram вернул не все сохранённые диалоги или сообщения. Нужный контакт можно открыть через поиск.' : ''
         for (const dialog of dialogs) {
@@ -252,7 +277,13 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       case 'authorizationStateWaitTdlibParameters':
       case 'authorizationStateClosing':
       case 'authorizationStateLoggingOut':
+        phase = 'connecting'
+        break
       case 'authorizationStateClosed':
+        phase = 'error'
+        errorText = 'Соединение с Telegram закрыто.'
+        for (const confirm of confirmations) confirm({ _: 'closed' })
+        scheduleReconnect()
         break
       default:
         fail(invalid('Telegram запросил дополнительный шаг входа. Повторите вход с QR.'))
@@ -320,7 +351,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     accountEmoji?.update(update)
     if (update._ === 'updateAuthorizationState') {
       void authorize(client, update.authorization_state).catch(error => {
-        if (driver?.client === client) fail(error)
+        if (driver?.client === client && authState === update.authorization_state._) fail(error)
       })
       return
     }
@@ -373,6 +404,8 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
 
   async function close() {
     generation++
+    cancelRetry()
+    phase = settings.ready ? 'idle' : 'setup'
     const current = driver
     driver = undefined
     accountEmoji = undefined
@@ -389,6 +422,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     authState = ''
     qrLink = ''
     qrImage = ''
+    errorText = ''
     for (const confirm of confirmations) confirm({ _: 'closed' })
     if (current && !current.client.isClosed()) await current.client.close()
   }
@@ -396,11 +430,10 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   async function start() {
     const closing = close()
     const revision = generation
-    await closing
-    if (revision !== generation) return
     phase = 'connecting'
-    errorText = ''
     try {
+      await closing
+      if (revision !== generation) return
       removedIds = dialogStore.removedIds?.() ?? new Set()
       localRemovals = dialogStore.localRemovalCursors?.() ?? new Map()
       const created = await createDriver(settings)
@@ -408,13 +441,27 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       driver = created
       const { client } = driver
       accountEmoji = createAccountEmoji(client, () => assertCurrent(client))
-      client.on('error', error => { if (driver?.client === client) fail(error) })
+      client.on('error', error => { if (driver?.client === client && authState !== 'authorizationStateClosed') fail(error) })
+      client.on('close', () => {
+        if (driver?.client === client) void authorize(client, { _: 'authorizationStateClosed' })
+      })
       client.on('update', update => onUpdate(client, update))
       const state = await client.invoke({ _: 'getAuthorizationState' })
-      if (revision === generation) await authorize(client, state)
+      if (revision === generation && !authState) await authorize(client, state)
     } catch (error) {
-      if (revision === generation) fail(error)
+      if (revision === generation && authState !== 'authorizationStateClosed') fail(error)
     }
+  }
+
+  async function startOnce() {
+    const attempt = start()
+    starting = attempt
+    try { await attempt }
+    finally { if (starting === attempt) starting = undefined }
+  }
+
+  function isReady() {
+    return Boolean(phase === 'ready' && verifiedId && self && driver && !driver.client.isClosed())
   }
 
   function activeDialog(chatId) {
@@ -424,7 +471,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   }
 
   function readyClient() {
-    if (phase !== 'ready' || !verifiedId || !driver) throw invalid('Сначала подключите аккаунт Telegram.')
+    if (!isReady()) throw invalid('Сначала подключите аккаунт Telegram.')
     return driver.client
   }
   function assertCurrent(client) {
@@ -554,9 +601,8 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     },
     async connect() {
       if (!settings.ready) throw invalid('Заполните настройки Telegram в .env.local.')
-      if (phase !== 'idle' && phase !== 'error') return
-      starting ??= start().finally(() => { starting = undefined })
-      await starting
+      if (starting) return starting
+      if (phase === 'idle' || phase === 'error') await startOnce()
     },
     async password(password) {
       if (phase !== 'password' || typeof password !== 'string' || !password) {
@@ -574,7 +620,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       phase = 'idle'
       errorText = ''
     },
-    isReady: () => phase === 'ready',
+    isReady,
     async markViewed(chatId, messageId) {
       await activeDialog(chatId).markViewed(messageId)
     },
@@ -762,6 +808,8 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         await confirmedSend(target, async () => [await target.sendPhoto(path, text, draft.replyToId)])
       } finally { await unlink(path).catch(() => {}) }
     },
-    close,
+    async close() {
+      await Promise.all([close(), starting])
+    },
   }
 }

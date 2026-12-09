@@ -614,7 +614,7 @@ async function send() {
           <SelectItem v-for="item in accounts" :key="item.name" :value="item.name" :text-value="item.label || item.name"
             class="min-h-12 pr-10 [&>span:last-child]:min-w-0 [&>span:last-child]:flex-1">
             <TelegramAccountIdentity :account="item.name" :label="operatorLabel(accounts, item.name)" show-handle
-              :profile="item.name === operator ? state?.self : item.profile" :phase="item.name === operator ? state?.phase : item.ready ? 'ready' : 'idle'" />
+              :profile="item.name === operator ? state?.self : item.profile" :phase="(item.name === operator ? state?.phase : undefined) ?? item.phase ?? (item.ready ? 'ready' : 'idle')" />
             <Badge as="span" variant="secondary" class="min-w-6 tabular-nums" :class="{ 'opacity-65': !item.unreadMessages }"
               :title="item.ready ? 'Непрочитанные сообщения от авторов из пачек' : 'Счётчик недоступен без подключения'">
               <span class="sr-only">{{ item.ready ? 'Непрочитанных сообщений от авторов из пачек: ' : 'Счётчик недоступен без подключения' }}</span>

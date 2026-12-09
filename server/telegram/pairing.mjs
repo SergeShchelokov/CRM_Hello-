@@ -13,21 +13,29 @@ export function registerPairedAccount(workspace, sessions, operatorConfig, confi
   if (adopted) {
     Object.assign(config, next, { pairing: false, accountId: user.id, label: user.label, sessionKey })
     sessions.set(name, session)
-    if (previous) void previous.close().catch(() => {})
   }
-  return { name, existing: Boolean(existing), adopted }
+  return { name, existing: Boolean(existing), adopted, closing: adopted ? previous?.close() : undefined }
 }
 
 export function createAccountPairing(createSession, register, removeFiles) {
   const attempts = new Map()
+  const pending = new Set()
   const validId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+
+  function track(closing) {
+    if (!closing) return
+    pending.add(closing)
+    const done = () => pending.delete(closing)
+    closing.then(done, done)
+    return closing
+  }
 
   function discard(attempt) {
     if (attempt.adopted) return
-    attempt.cleanup ??= Promise.resolve(attempt.starting).then(async () => {
+    attempt.cleanup ??= track(Promise.resolve(attempt.starting).then(async () => {
       try { await attempt.session.discardPairing() }
       finally { await removeFiles(attempt.key) }
-    })
+    }))
     return attempt.cleanup
   }
 
@@ -44,6 +52,7 @@ export function createAccountPairing(createSession, register, removeFiles) {
     attempt.session = createSession(attempt.key, (config, user) => {
       if (attempts.get(id) !== attempt) return false
       const result = register(config, attempt.session, user)
+      track(result.closing)
       attempt.adopted = result.adopted
       attempt.result = { phase: 'done', name: result.name, label: user.label, existing: result.existing }
       // A duplicate scan owns only its temporary login, never the connected session.
@@ -77,6 +86,6 @@ export function createAccountPairing(createSession, register, removeFiles) {
       const state = attempt.session.loginState()
       return attempt.result ?? { ...state, phase: state.phase === 'idle' ? 'connecting' : state.phase }
     },
-    close: () => Promise.allSettled([...attempts.keys()].map(cancel)),
+    close: () => Promise.allSettled([...Array.from(attempts.keys(), cancel), ...pending]),
   }
 }

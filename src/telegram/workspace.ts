@@ -1,6 +1,6 @@
-import type { TelegramOperatorProfile } from './api'
+import type { TelegramOperatorProfile, TelegramTestState } from './api'
 
-export type Operator = { name: string; label?: string | null; profile?: TelegramOperatorProfile; ready: boolean; unreadMessages: number; next_at: number; hold: string; autoDistribute?: boolean }
+export type Operator = { name: string; label?: string | null; profile?: TelegramOperatorProfile; phase?: TelegramTestState['phase']; ready: boolean; unreadMessages: number; next_at: number; hold: string; autoDistribute?: boolean }
 export function operatorLabel(operators: Operator[] | undefined, name: string) {
   return operators?.find(item => item.name === name)?.label || '@' + name
 }
