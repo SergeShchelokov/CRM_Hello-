@@ -1,0 +1,24 @@
+import type { TelegramOperatorProfile } from './api'
+
+export type Operator = { name: string; label?: string | null; profile?: TelegramOperatorProfile; ready: boolean; unreadMessages: number; next_at: number; hold: string; autoDistribute?: boolean }
+export function operatorLabel(operators: Operator[] | undefined, name: string) {
+  return operators?.find(item => item.name === name)?.label || '@' + name
+}
+export type Campaign = { id: number; batch: number; account: string; state: 'running'|'paused'|'done'|'stopped'; total: number; sent: number; skipped: number; current: string; lastSent: string; cooldownUntil: number; uncertain: {peer:string;reason:string}[] }
+export type Distribution = {
+  id: string
+  running: boolean
+  result: { processed: number; replies: number; untracked: number; failed: number; offline: string[]; migrated: string[]; stopped: boolean }
+}
+export type BatchAssignment = { account: string; batch: number }
+export type Workspace = { distribution?: Distribution | null; primary: string; accounts: Operator[]; jobs: Campaign[]; sentBatches: number[]; assignments?: BatchAssignment[]; unreadMessages: number }
+export type OpenedBatch = { number: number; chatIds: string[]; unavailable: number }
+export type BatchOption = { number: number; count: number }
+
+export async function workspaceRequest<T>(route: string, body?: Record<string, unknown>, account?: string, signal?: AbortSignal): Promise<T> {
+  const url = '/api/telegram-test/' + route + (account ? '?account=' + encodeURIComponent(account) : '')
+  const res = await fetch(url, body ? { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal } : {cache:'no-store', signal})
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || 'Локальный сервер недоступен.')
+  return data as T
+}

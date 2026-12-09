@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import type { Lead } from './demo'
 import MessageComposer from './MessageComposer.vue'
-import { quickReplyCommand } from './quickReplies'
+import { quickReplyCommand, useQuickReplies } from './quickReplies'
 
 const props = defineProps<{
   recipients: Pick<Lead, 'number' | 'telegram'>[]
@@ -19,12 +19,13 @@ const open = defineModel<boolean>('open', { required: true })
 const text = defineModel<string>('text', { required: true })
 const images = defineModel<File[]>('images', { required: true })
 const composer = shallowRef<InstanceType<typeof MessageComposer>>()
+const { replies } = useQuickReplies()
 const plural = new Intl.PluralRules('ru')
 const sendLabel = computed(() => {
   const count = props.recipients.length
   return count ? `Отправить ${count} ${plural.select(count) === 'one' ? 'автору' : 'авторам'}` : 'Отправить'
 })
-const canSend = computed(() => props.recipients.length && (text.value.trim() || images.value.length) && quickReplyCommand(text.value) === undefined)
+const canSend = computed(() => props.recipients.length && (text.value.trim() || images.value.length) && quickReplyCommand(text.value, replies.value) === undefined)
 
 function focusMessage(event: Event) {
   if (!composer.value) return

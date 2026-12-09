@@ -13,6 +13,7 @@ import { batchProgress, type Batch, type Lead } from './demo'
 const props = defineProps<{
   ready: Batch[]
   working: { number: number; contacts: Lead[] }[]
+  importPaused?: boolean
   loading: boolean
   sourceError: string
   storageReady: boolean
@@ -165,7 +166,7 @@ async function dropInWork(event: DragEvent) {
           <Badge variant="secondary" class="tabular-nums">{{ col.groups.length }}</Badge>
         </div>
         <p v-if="!col.groups.length && (!loading || col.id === 'work')" class="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
-          {{ view === 'archive' ? 'Архив пуст.' : view === 'favorites' ? 'Здесь появятся избранные авторы и пачки.' : col.id === 'ready' ? 'Готовые пачки появятся после проверки в общей таблице.' : 'Перетащите сюда пачку или выберите авторов для переноса.' }}
+          {{ importPaused ? (col.id === 'ready' ? 'Подгрузка пачек приостановлена.' : 'Пачек в работе нет.') : view === 'archive' ? 'Архив пуст.' : view === 'favorites' ? 'Здесь появятся избранные авторы и пачки.' : col.id === 'ready' ? 'Готовые пачки появятся после проверки в общей таблице.' : 'Перетащите сюда пачку или выберите авторов для переноса.' }}
         </p>
         <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1"
           :style="selected.size ? { paddingBottom: `calc(max(40px, env(safe-area-inset-bottom)) + ${panelHeight}px + 12px)` } : undefined">

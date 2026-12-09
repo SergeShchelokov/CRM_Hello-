@@ -141,6 +141,14 @@
   }
 }
 
+@layer utilities {
+  :where(:root:not(.dark)) .chat-workspace { background-color: #ebebed; }
+  :where(:root:not(.dark) .chat-workspace) .chat-panel,
+  :where(:root:not(.dark)) .chat-author-dialog { background-color: #fafafa; }
+  :where(:root:not(.dark) .chat-workspace) .telegram-bubble { background-color: #fff; }
+  :where(:root:not(.dark) .chat-workspace) .crm-navigation { background-color: transparent; }
+}
+
 .crm-navigation[data-slot="tabs-list"] {
   height: 40px;
 }
@@ -168,6 +176,9 @@
   margin-inline: auto;
   box-shadow: 0 8px 32px rgb(0 0 0 / 13%), 0 2px 8px rgb(0 0 0 / 6%);
 }
+.board-actions.chat-selection-actions {
+  position: absolute;
+}
 .dark .board-actions {
   box-shadow: 0 8px 32px rgb(0 0 0 / 35%), 0 2px 8px rgb(0 0 0 / 20%);
 }
@@ -186,3 +197,19 @@
   .batch-card-leave-to { opacity: 0; transform: translateX(8px); }
   .batch-card-leave-active { position: absolute; inset-inline: 0; pointer-events: none; }
 }
+
+.message-text-link, .link-editor a {
+  color: #16669d;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.dark :is(.message-text-link, .link-editor a) { color: #82caff; }
+:is(.message-text-link, .link-editor a):hover { text-decoration-thickness: 2px; }
+/* Telegram Desktop's default message width at 100% scale. */
+.telegram-bubble { box-sizing: border-box; width: fit-content; max-width: min(430px, 90%); min-width: 0; overflow-wrap: anywhere; }
+.telegram-bubble.photo-album { width: min(430px, 90%); }
+.telegram-bubble[data-outgoing] { align-self: flex-end; }
+.telegram-bubble[data-outgoing] > :first-child { align-self: flex-end; }
+.inline-custom-emoji { display: inline-block; width: 1.4em; height: 1.4em; vertical-align: -.3em; object-fit: contain; }
+.editor-custom-emoji:has(> .inline-custom-emoji) > .editor-emoji-fallback { display: none; }

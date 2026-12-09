@@ -1,10 +1,7 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
-import { useColorMode } from '@vueuse/core'
-import logoLightMark from './assets/hello-light-mark.svg'
-import logoLightWord from './assets/hello-light-wordmark.svg'
-import logoDarkMark from './assets/hello-dark-mark.svg'
-import logoDarkWord from './assets/hello-dark-wordmark.svg'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
+import { emojiAccountKey } from './telegram/account-emoji'
+import { useColorMode, useMediaQuery } from '@vueuse/core'
 import { createFilter, createSelection, createSingle, useTimer } from '@vuetify/v0'
 import {
   ArrowLeft, ArrowRight, ArrowUpRight, Camera, Check, ChevronLeft, Circle, CircleHelp,
@@ -26,7 +23,13 @@ import BatchBoard from './BatchBoard.vue'
 import BulkMessageDialog from './BulkMessageDialog.vue'
 import { loadLeads, saveLeads } from './crmStorage'
 import MessageComposer from './MessageComposer.vue'
+import LinkedText from './telegram/LinkedText.vue'
+import { readDraft } from './telegram/text-links.mjs'
+import FilePhotoGallery from './FilePhotoGallery.vue'
 import MessageImage from './MessageImage.vue'
+import PhotoAlbumGrid from './PhotoAlbumGrid.vue'
+import AccountQueues from './telegram/AccountQueues.vue'
+import { workspaceRequest, type BatchAssignment, type OpenedBatch, type Workspace } from './telegram/workspace'
 import TelegramTestDialog from './telegram/TelegramTestDialog.vue'
 import { canSendFirst, classifyReply, hasFirstMessage, makeLead, statusLabel, type Batch, type Lead, type Status } from './demo'
 import { demoBatches } from './publicDemo'
@@ -39,8 +42,46 @@ type BulkResult = { lead: Lead; skippedReason?: string }
 type BulkRun = Draft & { mode: SendMode; targets: Lead[]; results: BulkResult[]; stopped?: boolean }
 
 const publicDemo = import.meta.env.MODE === 'demo'
+const inboxOnly = Boolean(import.meta.env.CRM_INBOX_ONLY)
 const theme = useColorMode({ initialValue: 'dark', storageKey: 'hello-crm-theme' })
-provideQuickReplies()
+const { replies } = provideQuickReplies()
+const workspace = shallowRef<Workspace>()
+const operator = ref('')
+provide(emojiAccountKey, operator)
+const workspaceError = ref('')
+let workspaceTimer: number | undefined
+let workspacePoll = false
+let workspaceRevision = 0
+function setAssignments(assignments: BatchAssignment[]) {
+  workspaceRevision++
+  if (workspace.value) workspace.value = { ...workspace.value, assignments }
+}
+function setAutoDistribution(account: string, enabled: boolean) {
+  workspaceRevision++
+  const current = workspace.value
+  if (current) workspace.value = {
+    ...current, accounts: current.accounts.map(item => item.name === account ? { ...item, autoDistribute: enabled } : item),
+  }
+}
+async function refreshWorkspace() {
+  if (workspacePoll) return
+  workspacePoll = true
+  const revision = workspaceRevision
+  try {
+    const data = await workspaceRequest<Workspace>('workspace')
+    if (revision !== workspaceRevision) return
+    workspace.value = data
+    if (!operator.value) operator.value = data.primary
+    workspaceError.value = ''
+  } catch { workspaceError.value = 'Не удалось загрузить состояние аккаунтов и очередей.' }
+  finally { workspacePoll = false }
+}
+const openedBatch = shallowRef<OpenedBatch>()
+function openOperator(name: string, batch?: OpenedBatch) {
+  openedBatch.value = batch
+  operator.value = name
+  activeTab.value = 'chats'
+}
 const workingLeads = ref<Lead[]>([])
 const imported = shallowRef<Batch[]>([])
 const sourceLoading = shallowRef(true)
@@ -64,8 +105,28 @@ const readyBatches = computed(() => {
     .filter(batch => batch.contacts.length)
 })
 const leads = computed(() => workingLeads.value.filter(lead => !lead.excluded))
+const showAnalytics = false
 const AnalyticsView = defineAsyncComponent(() => import('./AnalyticsView.vue'))
-const activeTab = shallowRef('batches')
+const activeTab = shallowRef(inboxOnly ? 'chats' : 'batches')
+watch(activeTab, tab => { if (tab !== 'chats') openedBatch.value = undefined })
+const wideInbox = useMediaQuery('(min-width: 64rem)')
+const navigation = ref<HTMLElement>()
+const navigationTarget = shallowRef<HTMLElement | null>(null)
+watch([wideInbox, activeTab, operator, () => Boolean(workspace.value)], async () => {
+  const focused = document.activeElement
+  const wasFocused = focused instanceof HTMLElement && navigation.value?.contains(focused)
+  await nextTick()
+  const target = inboxOnly && wideInbox.value
+    ? document.querySelector<HTMLElement>(activeTab.value === 'batches' ? '[data-batch-navigation]' : '[data-chat-navigation]') : null
+  if (target === navigationTarget.value) return
+  navigationTarget.value = target
+  await nextTick()
+  if (wasFocused && document.activeElement === document.body) {
+    const next = focused.matches('[role="tab"]')
+      ? navigation.value?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') : focused
+    next?.focus({ preventScroll: true })
+  }
+})
 const query = shallowRef('')
 const statusFilter = shallowRef<Filter>('all')
 const batchFilter = shallowRef('all')
@@ -120,7 +181,7 @@ const sending = computed(() => !!currentRecipient.value)
 const sentCount = computed(() => bulkRun.value?.results.filter(result => !result.skippedReason).length ?? 0)
 const skippedCount = computed(() => (bulkRun.value?.results.length ?? 0) - sentCount.value)
 const canSendSingle = computed(() => storageReady.value && selected.value?.telegramUrl && (selected.value.draft.trim() || selected.value.draftImages.length)
-  && quickReplyCommand(selected.value.draft) === undefined)
+  && quickReplyCommand(selected.value.draft, replies.value) === undefined)
 
 const icons = { new: Circle, waiting: Clock3, interested: Check, declined: CircleX, review: CircleHelp }
 const statusKeys = Object.keys(statusLabel) as Status[]
@@ -155,6 +216,19 @@ watch([query, statusFilter, batchFilter, () => scopedLeads.value.length], () => 
 }, { immediate: true })
 
 onMounted(async () => {
+  if (inboxOnly) {
+    void refreshWorkspace()
+    workspaceTimer = window.setInterval(refreshWorkspace, 2000)
+    sourceLoading.value = false
+    try {
+      await saveLeads([])
+      localStorage.removeItem('hello-crm-board-marks')
+      storageReady.value = true
+    } catch {
+      storageError.value = 'Не удалось очистить локальные данные CRM. Обновите страницу для повтора.'
+    }
+    return
+  }
   if (publicDemo) {
     imported.value = demoBatches()
     sourceLoading.value = false
@@ -171,7 +245,7 @@ onMounted(async () => {
     storageError.value = 'Не удалось открыть локальное хранилище прогресса.'
   }
 })
-onUnmounted(() => window.clearInterval(refreshTimer))
+onUnmounted(() => { window.clearInterval(refreshTimer); window.clearInterval(workspaceTimer) })
 
 watch([selectedId, () => selected.value?.messages.length, mobilePage, activeTab], async () => {
   replyOpen.value = false
@@ -256,7 +330,7 @@ function openStatus(status: Status | 'all') {
 function previewMessage(lead: Lead) {
   const message = lead.messages.at(-1)
   if (!message) return 'Диалог не начат'
-  return `${message.direction === 'out' ? 'Вы: ' : ''}${message.text || 'Изображение'}`
+  return `${message.direction === 'out' ? 'Вы: ' : ''}${readDraft(message.text || '').text || 'Изображение'}`
 }
 
 function move(offset: number) {
@@ -358,7 +432,7 @@ function reuseBulkDraft() {
 function sendBulkDemo() {
   const text = bulkText.value.trim()
   const targets = bulkTargets.value
-  if ((!text && !bulkImages.value.length) || quickReplyCommand(text) !== undefined || !targets.length || sending.value || !storageReady.value) return
+  if ((!text && !bulkImages.value.length) || quickReplyCommand(text, replies.value) !== undefined || !targets.length || sending.value || !storageReady.value) return
 
   bulkRun.value = { mode: bulkMode.value, targets, text, images: [...bulkImages.value], results: [] }
   bulkDrafts.delete(draftKey.value)
@@ -431,30 +505,40 @@ function checkedDate(value: string) {
 </script>
 
 <template>
-  <Tabs v-model="activeTab" class="flex h-dvh flex-col gap-0 overflow-hidden bg-background text-foreground">
-    <header class="grid shrink-0 grid-cols-[1fr_auto] items-center gap-y-2 border-b px-4 py-2 sm:h-16 sm:grid-cols-[1fr_auto_1fr] sm:gap-x-3 sm:px-6 sm:py-0">
-      <h1 aria-label="HELLO CRM" class="flex w-fit items-center gap-1">
-        <span class="relative size-[22px] shrink-0 rounded-full bg-[#a3e000]">
-          <img :src="theme === 'dark' ? logoDarkMark : logoLightMark" alt="" class="absolute top-1 left-1" />
-        </span>
-        <img :src="theme === 'dark' ? logoDarkWord : logoLightWord" alt="" />
-      </h1>
-      <TabsList class="crm-navigation col-span-2 row-start-2 justify-self-center sm:col-span-1 sm:col-start-2 sm:row-start-1" aria-label="Разделы CRM">
-        <TabsTrigger value="batches">Пачки</TabsTrigger>
-        <TabsTrigger value="chats">Чаты</TabsTrigger>
-        <TabsTrigger value="analytics">Аналитика</TabsTrigger>
-      </TabsList>
-      <div class="col-start-2 row-start-1 flex items-center justify-self-end gap-2 sm:col-start-3">
+  <Tabs v-model="activeTab" :class="{ 'chat-workspace': inboxOnly }" class="flex h-dvh flex-col gap-0 overflow-hidden bg-background text-foreground">
+    <Teleport :to="navigationTarget || 'body'" :disabled="!navigationTarget">
+    <header ref="navigation" :class="inboxOnly
+      ? ['chat-navigation grid h-16 min-w-0 shrink-0 grid-cols-[minmax(0,1fr)_minmax(0,max-content)_minmax(2.5rem,1fr)] items-center gap-x-2', !navigationTarget && 'mx-2 mt-2 sm:mx-3']
+      : 'grid shrink-0 grid-cols-[1fr_auto] items-center gap-y-2 border-b px-4 py-2 sm:h-16 sm:grid-cols-[1fr_auto_1fr] sm:gap-x-3 sm:px-6 sm:py-0'">
+      <h1 class="sr-only">HELLO CRM</h1>
+      <div :class="inboxOnly ? 'chat-panel col-start-2 row-start-1 flex h-full min-w-0 max-w-full items-center justify-self-center rounded-2xl bg-muted px-2.5 py-2 dark:bg-card' : 'contents'">
+        <TabsList class="crm-navigation col-span-2 row-start-2 justify-self-center sm:col-span-1 sm:col-start-2 sm:row-start-1" aria-label="Разделы CRM">
+          <TabsTrigger value="batches">Аккаунты и пачки</TabsTrigger>
+          <TabsTrigger value="chats" class="gap-2">
+            Чаты
+            <Badge v-if="workspace && workspace.unreadMessages > 0" as="span"
+              class="h-[18px] rounded-md border-0 bg-zinc-950 px-1.5 py-0 text-[9px] leading-3 font-medium text-white tabular-nums"
+              title="Непрочитанные сообщения от авторов из пачек">
+              <span class="sr-only">Непрочитанных сообщений от авторов из пачек </span>{{ workspace.unreadMessages }}
+            </Badge>
+          </TabsTrigger>
+          <TabsTrigger v-if="showAnalytics" value="analytics">Аналитика</TabsTrigger>
+        </TabsList>
+      </div>
+      <div class="row-start-1 ms-auto flex items-center justify-self-end gap-2" :class="inboxOnly ? 'col-start-3' : 'col-start-2 sm:col-start-3'">
         <span v-if="activeTab !== 'batches' && batchFilter !== 'all'" class="hidden text-xs text-muted-foreground lg:inline">Пачка №{{ batchFilter }}</span>
-        <TelegramTestDialog v-if="!publicDemo" />
-        <Badge variant="outline">Демо</Badge>
-        <Button variant="ghost" size="icon" :aria-label="theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'"
+        <TelegramTestDialog v-if="!publicDemo && !inboxOnly" />
+        <Badge v-if="!inboxOnly" variant="outline">Демо</Badge>
+        <Button variant="ghost" size="icon" :class="inboxOnly && 'chat-panel size-10 shrink-0 rounded-full bg-card text-muted-foreground hover:bg-muted hover:text-foreground'"
+          :aria-label="theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'"
           :title="theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'" @click="theme = theme === 'dark' ? 'light' : 'dark'">
           <Sun v-if="theme === 'dark'" /><Moon v-else />
         </Button>
       </div>
     </header>
+    </Teleport>
 
+    <p v-if="workspaceError" role="alert" class="border-b p-2 text-sm text-destructive">{{ workspaceError }}</p>
     <p v-if="storageError" role="alert" class="flex shrink-0 items-center justify-between gap-3 border-b px-4 py-2 text-sm text-destructive sm:px-6">
       {{ storageError }}
       <Button v-if="storageReady" size="sm" variant="outline" @click="persistWork">Повторить сохранение</Button>
@@ -513,9 +597,11 @@ function checkedDate(value: string) {
       </div>
     </div>
 
-    <TabsContent as="main" value="batches" class="flex min-h-0 flex-1 flex-col overflow-hidden bg-muted/25">
-      <BatchBoard
+    <TabsContent as="main" value="batches" :force-mount="inboxOnly" v-show="activeTab === 'batches'" class="flex min-h-0 flex-1 flex-col overflow-hidden" :class="{ 'bg-muted/25': !inboxOnly }">
+      <AccountQueues v-if="inboxOnly && workspace" :workspace="workspace" @changed="refreshWorkspace" @assignments-changed="setAssignments" @open-account="openOperator" />
+      <BatchBoard v-else-if="!inboxOnly"
         :ready="readyBatches"
+        :import-paused="inboxOnly"
         :working="workBatches"
         :loading="sourceLoading"
         :source-error="sourceError"
@@ -529,7 +615,15 @@ function checkedDate(value: string) {
       />
     </TabsContent>
 
-    <TabsContent as="main" value="chats" class="min-h-0 flex-1 lg:grid lg:grid-cols-[minmax(17.5rem,22rem)_minmax(0,1fr)_minmax(16rem,19rem)]">
+    <TabsContent v-if="inboxOnly" v-show="activeTab === 'chats'" force-mount as="main" value="chats" class="min-h-0 flex-1">
+      <KeepAlive>
+        <TelegramTestDialog v-if="workspace && operator" :key="operator" inbox :operator="operator" :accounts="workspace.accounts"
+          :visible="activeTab === 'chats'" :opened-batch="openedBatch" @show-all="openedBatch = undefined" @auto-distribution="setAutoDistribution" @switch-account="openOperator">
+          <template #navigation><div data-chat-navigation class="hidden min-w-0 shrink-0 empty:hidden lg:block" /></template>
+        </TelegramTestDialog>
+      </KeepAlive>
+    </TabsContent>
+    <TabsContent v-else as="main" value="chats" class="min-h-0 flex-1 lg:grid lg:grid-cols-[minmax(17.5rem,22rem)_minmax(0,1fr)_minmax(16rem,19rem)]">
       <aside
         aria-label="Очередь авторов"
         class="h-full min-h-0 flex-col bg-sidebar text-sidebar-foreground lg:flex lg:border-r"
@@ -720,8 +814,8 @@ function checkedDate(value: string) {
               <div
                 v-for="(message, index) in selected.messages"
                 :key="index"
-                class="flex max-w-[92%] flex-col gap-1.5 sm:max-w-[80%]"
-                :class="message.direction === 'out' ? 'self-end items-end' : 'self-start items-start'"
+                class="telegram-bubble flex flex-col gap-1.5" :class="{ 'photo-album': (message.images?.length ?? 0) > 1 }"
+                :data-outgoing="message.direction === 'out' || undefined"
               >
                 <div class="flex items-center gap-2 text-xs text-muted-foreground">
                   <span>{{ message.direction === 'out' ? 'Вы' : 'Автор' }}</span>
@@ -731,12 +825,12 @@ function checkedDate(value: string) {
                   class="min-w-0 space-y-2 rounded-xl px-3.5 py-2.5 text-sm leading-relaxed"
                   :class="message.direction === 'out' ? 'bg-primary text-primary-foreground dark:bg-secondary dark:text-secondary-foreground' : 'border bg-card text-card-foreground'"
                 >
-                  <ul v-if="message.images?.length" aria-label="Изображения в сообщении" class="grid w-72 max-w-full gap-2">
-                    <li v-for="(image, imageIndex) in message.images" :key="imageIndex" class="min-w-0">
-                      <MessageImage :image="image" />
-                    </li>
-                  </ul>
-                  <p v-if="message.text" class="whitespace-pre-wrap break-words">{{ message.text }}</p>
+                  <FilePhotoGallery v-if="message.images?.length" :files="message.images" v-slot="{ preview }">
+                    <PhotoAlbumGrid :items="message.images" v-slot="{ item, index }">
+                      <MessageImage :image="item" :tile="message.images.length > 1" @preview="preview(index)" />
+                    </PhotoAlbumGrid>
+                  </FilePhotoGallery>
+                  <p v-if="message.text" class="whitespace-pre-wrap break-words"><LinkedText v-bind="readDraft(message.text)" /></p>
                 </div>
               </div>
               <div ref="lastMessage" aria-hidden="true" />
@@ -751,6 +845,7 @@ function checkedDate(value: string) {
                 v-model:text="selected.draft"
                 v-model:images="selected.draftImages"
                 :label="selected.messages.length ? 'Ваше сообщение' : 'Черновик первого сообщения'"
+                :send-on-enter="sendDemo"
                 class="max-h-[40dvh] overflow-y-auto px-1"
               />
               <p v-else class="mb-2 text-sm text-muted-foreground">{{ selected.status === 'declined' ? 'Автор отказался. Диалог исключён из очереди на отправку.' : 'Личный Telegram не подтверждён.' }}</p>
@@ -870,7 +965,7 @@ function checkedDate(value: string) {
         </ScrollArea>
       </aside>
     </TabsContent>
-    <TabsContent as="main" value="analytics" class="min-h-0 flex-1 overflow-y-auto bg-muted/25">
+    <TabsContent v-if="showAnalytics" as="main" value="analytics" class="min-h-0 flex-1 overflow-y-auto bg-muted/25">
       <AnalyticsView :counts="statusCounts" :total="scopedLeads.length" :contacted="contacted.length" :interested-contacted="interestedContacted" :batch="batchFilter" @status="openStatus" />
     </TabsContent>
   </Tabs>
@@ -888,3 +983,20 @@ function checkedDate(value: string) {
     @send="sendBulkDemo"
   />
 </template>
+
+<style scoped>
+.chat-navigation .crm-navigation {
+  max-width: 100%;
+  overflow-x: auto;
+  justify-content: safe center;
+  background: transparent;
+  scrollbar-width: none;
+}
+.chat-navigation .crm-navigation :deep([role="tab"]) {
+  flex: none;
+  padding-inline: 0.75rem;
+}
+@media (max-width: 29rem) {
+  .crm-navigation :deep([role="tab"]) { padding-inline: 0.625rem; }
+}
+</style>
