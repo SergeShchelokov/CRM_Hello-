@@ -378,6 +378,11 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
     const ownNames = new Set([account, ...JSON.parse(identityFor(account)?.usernames ?? '[]')])
     const saved = new Map(savedDialogs(account).filter(row => row.profile)
       .map(row => [normalizeUsername(row.profile.telegram), row]))
+    // Removed dialogs are absent from the inbox, but the batch still owns its verified IDs.
+    const batchChatIds = new Map(all(`SELECT t.peer, t.chat_id FROM targets t JOIN campaigns c ON c.id=t.campaign_id
+      WHERE c.account=? AND c.batch=? AND t.chat_id IS NOT NULL ORDER BY c.id, t.rowid`, account, number)
+      .map(row => [row.peer, row.chat_id]))
+    const reopenIds = removedDialogIds(account)
     const connected = new Set(session.connectedDialogs().map(dialog => dialog.id))
     const seen = new Set()
     const chatIds = new Set()
@@ -388,12 +393,13 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
       if (seen.has(peer) || ownNames.has(peer)) continue
       seen.add(peer)
       const existing = saved.get(peer)
-      if (existing?.profile.batch === number && connected.has(existing.chatId)) {
-        chatIds.add(String(existing.chatId))
+      const savedId = batchChatIds.get(peer) ?? existing?.chatId
+      if (existing?.profile.batch === number && existing.chatId === savedId && connected.has(savedId) && !reopenIds.has(savedId)) {
+        chatIds.add(String(savedId))
         continue
       }
       let dialog
-      try { dialog = await session.prepare(peer, profile, existing?.chatId) }
+      try { dialog = await session.prepare(peer, profile, savedId, reopenIds) }
       catch (error) {
         if (!isMissingChat(error) && error.code !== 'TEST_CHAT_INVALID' && error.code !== 'TEST_CHAT_NOT_FOUND') throw error
         unavailable++

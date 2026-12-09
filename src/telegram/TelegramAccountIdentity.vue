@@ -37,7 +37,7 @@ const status = computed(() => {
     <span class="min-w-0 flex-1">
       <span class="block truncate text-base leading-6" :title="label">{{ name }}</span>
       <span v-if="showHandle && label !== name" class="block truncate text-xs text-muted-foreground">{{ label }}</span>
-      <span class="block truncate text-xs text-muted-foreground" :class="{ 'sr-only': compact && showHandle && label !== name }" :title="status">{{ status }}</span>
+      <span class="block truncate text-xs text-muted-foreground" :class="{ 'sr-only': compact && phase === 'ready' && showHandle && label !== name }" :title="status">{{ status }}</span>
     </span>
   </span>
 </template>
