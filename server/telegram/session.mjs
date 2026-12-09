@@ -684,11 +684,19 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       localRemovals.delete(id)
       return dialog
     },
-    async prepare(peer, profile, savedId) {
+    async prepare(peer, profile, savedId, reopenIds) {
       const client = readyClient()
       const opened = await openTestDialog(client, verifiedId, peer, '', savedId || 0)
-      if (removedIds.has(opened.id)) throw invalid('Чат удалён из этого аккаунта.', 'TEST_CHAT_INVALID')
+      const reopen = reopenIds?.has(opened.id)
+      if (removedIds.has(opened.id) && !reopen) throw invalid('Чат удалён из этого аккаунта.', 'TEST_CHAT_INVALID')
       const attached = await attachDialog(client, opened)
+      if (reopen) {
+        assertCurrent(client)
+        if (!dialogs.includes(attached) || removing.has(attached)) throw invalid('Чат удаляется.', 'TEST_CHAT_INVALID')
+        dialogStore.remember(attached.id)
+        removedIds.delete(attached.id)
+        localRemovals.delete(attached.id)
+      }
       profiles.set(attached.id, profile)
       return attached
     },

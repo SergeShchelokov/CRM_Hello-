@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -267,6 +268,54 @@ test('the sidebar follows only the signed-in user, including avatar changes duri
     assert.equal(session.snapshot().self.status._,'userStatusEmpty')
   } finally { await session.close() }
   assert.equal(session.snapshot().self,undefined)
+})
+
+test('opening an assigned batch restores only its available hidden chats by their saved IDs without sending', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'crm-hidden-batch-'))
+  const file = join(directory, 'queue.sqlite')
+  let session
+  const work = openJobs(file, 'operator', () => session)
+  t.after(async () => {
+    await session?.close()
+    await work.close()
+    rmSync(directory, { recursive: true, force: true })
+  })
+  const profiles = [
+    { batch: 36, telegram: '@former_name' },
+    { batch: 36, telegram: '@not_a_person' },
+  ]
+  const fixture = new DatabaseSync(file)
+  try {
+    fixture.exec("INSERT INTO campaigns(id,batch,account,text,photo,state,created) VALUES(1,36,'operator','test','','done',1)")
+    const insert = fixture.prepare("INSERT INTO targets(campaign_id,peer,profile,state,chat_id) VALUES(1,?,?,'sent',?)")
+    for (const [i, profile] of profiles.entries()) insert.run(profile.telegram.slice(1), JSON.stringify(profile), 203 + i)
+  } finally { fixture.close() }
+  work.assign('operator', 36, null)
+  for (const id of [202, 203, 204]) work.forgetDialog('operator', id)
+  work.forgetDialog('other', 203)
+  const store = {
+    removedIds: () => work.removedDialogIds('operator'),
+    localRemovalCursors: () => work.localRemovalCursors('operator'),
+    remember: id => work.rememberContact('operator', id),
+  }
+  const openSession = () => connect(() => work.savedDialogs('operator'), store)
+  const connection = await openSession()
+  session = connection.session
+  assert.deepEqual(session.snapshot().dialogs, [])
+  await assert.rejects(session.prepare('former_name', profiles[0], 203), { code: 'TEST_CHAT_INVALID' })
+  const catalog = [{ number: 36, contacts: profiles }]
+  const expected = { chatIds: ['203'], unavailable: 1 }
+  assert.deepEqual(await work.openBatchChats('operator', 36, catalog), expected)
+  assert.deepEqual(await work.openBatchChats('operator', 36, catalog), expected)
+  assert.deepEqual(session.snapshot().dialogs.map(chat => [chat.id, chat.messages]), [['203', []]])
+  assert.deepEqual([...work.removedDialogIds('operator')].sort(), [202, 204])
+  assert.deepEqual([...work.removedDialogIds('other')], [203])
+  assert.equal(work.summary().jobs.length, 1)
+  assert.equal(connection.calls.some(req => /^send|^delete/.test(req._)), false)
+  assert.equal(connection.calls.some(req => req._ === 'searchPublicChat' && req.username === 'former_name'), false)
+  await session.close()
+  session = (await openSession()).session
+  assert.deepEqual(session.snapshot().dialogs.map(chat => chat.id), ['203'])
 })
 
 test('the personal operator suppresses old badges and removes chats only from its own CRM inbox', async () => {
