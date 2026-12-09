@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import QRCode from 'qrcode'
 import { createLocalClient } from './tdlib.mjs'
 import { createAccountEmoji } from './custom-emoji.mjs'
+import { noticeFromError, noticeFromUpdate } from './account-notice.mjs'
 import { avatarFile, checkDirectContact, downloadCurrentFile, isMissingChat, openTestDialog, operatorIdentity, operatorProfile, searchPeople } from './conversation.mjs'
 import { readDraft } from '../../src/telegram/text-links.mjs'
 
@@ -126,6 +127,7 @@ export async function confirmDialogSend(dialog, submit, confirmations, recordSen
 export function createTestSession(settings, storedDialogs = () => [], storedStatuses = () => new Map(), recordSent = () => {}, onIdentity, createDriver = createLocalClient, dialogStore = {}) {
   let phase = settings.ready ? 'idle' : 'setup'
   let verifiedId
+  const pendingNotices = new Map()
   let verifiedLabel
   let localChatRemoval = false
   let self
@@ -187,6 +189,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   async function authorize(client, state) {
     if (authState === state._ && (state._ !== 'authorizationStateWaitOtherDeviceConfirmation' || qrLink === state.link)) return
     authState = state._
+    if (state._ !== 'authorizationStateReady' && state._ !== 'authorizationStateWaitTdlibParameters') pendingNotices.clear()
     qrLink = ''
     qrImage = ''
     if (state._ !== 'authorizationStateReady') { dialogs = []; verifiedId = undefined; self = undefined; opening.clear() }
@@ -224,6 +227,8 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         }
         if (onIdentity?.(user) === false) return
         verifiedId = user.id
+        for (const notice of pendingNotices.values()) dialogStore.accountNotice?.(notice)
+        pendingNotices.clear()
         // QR pairing has now resolved the account to its stable CRM operator key.
         localChatRemoval = settings.account === 'izumrudov'
         self = operatorProfile(me)
@@ -348,6 +353,11 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
 
   function onUpdate(client, update) {
     if (driver?.client !== client) return
+    const notice = noticeFromUpdate(update)
+    if (notice) {
+      if (verifiedId) dialogStore.accountNotice?.(notice)
+      else pendingNotices.set(['frozen', 'unfrozen'].includes(notice.kind) ? 'freeze' : 'notice', notice)
+    }
     accountEmoji?.update(update)
     if (update._ === 'updateAuthorizationState') {
       void authorize(client, update.authorization_state).catch(error => {
@@ -404,6 +414,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
 
   async function close() {
     generation++
+    pendingNotices.clear()
     cancelRetry()
     phase = settings.ready ? 'idle' : 'setup'
     const current = driver
@@ -502,9 +513,16 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     opening.set(dialog.id, task)
     return task
   }
-  function confirmedSend(dialog, submit) {
+  async function confirmedSend(dialog, submit) {
     if (phase !== 'ready' || !dialogs.includes(dialog) || removing.has(dialog)) throw invalid('Диалог недоступен.')
-    return confirmDialogSend(dialog, submit, confirmations, recordSent)
+    const current = driver
+    try {
+      return await confirmDialogSend(dialog, submit, confirmations, recordSent)
+    } catch (error) {
+      const notice = noticeFromError(error)
+      if (notice && current === driver) dialogStore.accountNotice?.(notice)
+      throw error
+    }
   }
   async function sendPrepared(target, text, files, mode, replyToId, beforeNextGroup) {
     let start = 0

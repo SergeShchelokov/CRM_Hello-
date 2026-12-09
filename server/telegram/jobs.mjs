@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { classifyMessage, isOffer } from './classification.mjs'
 import { isMissingChat, normalizeUsername } from './conversation.mjs'
+import { noticeFromError } from './account-notice.mjs'
 
 import { readDraft } from '../../src/telegram/text-links.mjs'
 
@@ -21,6 +22,8 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
   db.exec(`
     PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS operators(name TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, hold TEXT NOT NULL DEFAULT '');
+    CREATE TABLE IF NOT EXISTS telegram_account_notices(account TEXT NOT NULL, frozen INTEGER NOT NULL,
+      kind TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(account,frozen));
     CREATE TABLE IF NOT EXISTS direct_contacts(account TEXT NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(account,user_id));
     CREATE TABLE IF NOT EXISTS removed_dialogs(account TEXT NOT NULL, chat_id INTEGER NOT NULL, PRIMARY KEY(account,chat_id));
     CREATE TABLE IF NOT EXISTS telegram_identities(account TEXT PRIMARY KEY, user_id INTEGER NOT NULL UNIQUE, label TEXT NOT NULL,
@@ -115,8 +118,23 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
   const pendingWorkers = () => Promise.allSettled(Array.from(workers.values(), worker => worker.task))
   const autoAccounts = new Set()
   let closing = false
+  function recordAccountNotice(account, notice) {
+    if (!notice) return
+    if (notice.kind === 'unfrozen' || notice.kind === 'cleared') {
+      run('DELETE FROM telegram_account_notices WHERE account=? AND frozen=?', account, Number(notice.kind === 'unfrozen'))
+      return
+    }
+    const frozen = notice.kind === 'frozen'
+    const expires = notice.seconds > 0 ? now() + notice.seconds * 1000 : 0
+    run(`INSERT INTO telegram_account_notices(account,frozen,kind,expires_at) VALUES(?,?,?,?)
+      ON CONFLICT(account,frozen) DO UPDATE SET kind=excluded.kind,expires_at=excluded.expires_at`,
+      account, Number(frozen), frozen ? 'blocked' : notice.kind, expires)
+  }
   function accounts() {
-    return all('SELECT o.name, o.next_at, o.hold, i.label FROM operators o LEFT JOIN telegram_identities i ON i.account=o.name ORDER BY o.rowid')
+    return all(`SELECT o.name, o.next_at, o.hold, i.label,
+      COALESCE((SELECT n.kind FROM telegram_account_notices n WHERE n.account=o.name AND (n.expires_at=0 OR n.expires_at>?)
+       ORDER BY n.frozen DESC LIMIT 1), CASE WHEN o.hold<>'' THEN 'warning' END) AS notice
+      FROM operators o LEFT JOIN telegram_identities i ON i.account=o.name ORDER BY o.rowid`, now())
   }
   function identityFor(account) {
     return get('SELECT user_id, label, usernames, session_key FROM telegram_identities WHERE account=?', account)
@@ -580,6 +598,7 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
       confirmDelivery(job, target.peer, 'sending')
       run('UPDATE operators SET next_at=? WHERE name=?',now()+intervalMs,name)
     } catch (err) {
+      recordAccountNotice(name, noticeFromError(err))
       const msg = String(err.message || '')
       const wait = /FLOOD(?:_PREMIUM)?_WAIT[_ ](\d+)|retry after\s+(\d+)/i.exec(msg)
       if (err.sentAttachmentIndexes?.length) {
@@ -631,7 +650,7 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
     }
     return pendingWorkers()
   }
-  return { accounts, addAccount, identityFor, findAccount, saveIdentity, summary, rememberBatches, profiles, batchMembership, savedDialogs, rememberContact, assign, openBatchChats, startAssigned, enqueue, control, stopAll, tick, chatStatuses, setChatStatus,
+  return { accounts, addAccount, identityFor, findAccount, saveIdentity, recordAccountNotice, summary, rememberBatches, profiles, batchMembership, savedDialogs, rememberContact, assign, openBatchChats, startAssigned, enqueue, control, stopAll, tick, chatStatuses, setChatStatus,
     localBatchCopies, recordFirst, startDistribution, stopDistribution, setAutoDistribution, classifyLiveMessage, removedDialogIds, localRemovalCursors, forgetDialog, markOldContact,
     async distributeReplies(legacy) {
       const state = startDistribution(legacy)

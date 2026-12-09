@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge'
+import type { AccountNotice } from './workspace'
 import { telegramAvatarUrl, telegramInitials, type TelegramOperatorProfile, type TelegramTestState } from './api'
 
 const props = defineProps<{
-  account: string; label: string; profile?: TelegramOperatorProfile; phase?: TelegramTestState['phase']; showHandle?: boolean; compact?: boolean
+  account: string; label: string; profile?: TelegramOperatorProfile; phase?: TelegramTestState['phase']; notice?: AccountNotice | null; showHandle?: boolean; compact?: boolean
 }>()
+const noticeLabels: Record<AccountNotice, string> = { spam: 'Спам', blocked: 'Блокировка', warning: 'Предупреждение' }
 const name = computed(() => props.profile?.name || props.label)
 const lastSeen = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 const status = computed(() => {
@@ -35,7 +38,12 @@ const status = computed(() => {
       <span v-if="status === 'В сети'" aria-hidden="true" class="absolute bottom-0 right-0 size-2.5 rounded-full bg-action-primary ring-2 ring-card" />
     </span>
     <span class="min-w-0 flex-1">
-      <span class="block truncate text-base leading-6" :title="label">{{ name }}</span>
+      <span class="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span class="min-w-0 truncate text-base leading-6" :title="label">{{ name }}</span>
+        <Badge v-if="notice" role="status" :variant="notice === 'warning' ? 'secondary' : 'destructive'">
+          <span class="sr-only">Уведомление Telegram. </span>{{ noticeLabels[notice] }}
+        </Badge>
+      </span>
       <span v-if="showHandle && label !== name" class="block truncate text-xs text-muted-foreground">{{ label }}</span>
       <span class="block truncate text-xs text-muted-foreground" :class="{ 'sr-only': compact && phase === 'ready' && showHandle && label !== name }" :title="status">{{ status }}</span>
     </span>
