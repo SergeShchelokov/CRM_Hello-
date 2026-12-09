@@ -180,7 +180,7 @@ function unassign(name:string, previous:number) {
           @pointerdown="focusName=item.name" @focusin="focusName=item.name">
           <div class="flex min-h-10 flex-1 items-center gap-3">
             <button type="button" class="min-w-0 flex-1 rounded-lg text-left" :aria-pressed="account===item.name" @click="focusName=item.name">
-              <TelegramAccountIdentity :account="item.name" :label="item.label || '@'+item.name" :profile="item.profile" :phase="item.phase ?? (item.ready ? 'ready' : 'idle')" show-handle compact />
+              <TelegramAccountIdentity :account="item.name" :label="item.label || '@'+item.name" :profile="item.profile" :notice="item.notice" :phase="item.phase ?? (item.ready ? 'ready' : 'idle')" show-handle compact />
             </button>
             <DropdownMenuRoot>
               <DropdownMenuTrigger as-child><Button variant="ghost" size="icon" class="size-10 rounded-full" :aria-label="'Действия аккаунта ' + (item.label || item.name)">

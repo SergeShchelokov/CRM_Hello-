@@ -101,6 +101,9 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
           config.accountId = user.id
           config.label = user.label
         }, undefined, {
+          accountNotice: notice => {
+            if (sessions.get(config.account) === session && !stopping) jobs?.recordAccountNotice(config.account, notice)
+          },
           localBatchCopies: () => jobs?.localBatchCopies(config.account),
           removedIds: () => jobs?.removedDialogIds(config.account),
           localRemovalCursors: () => jobs?.localRemovalCursors(config.account),

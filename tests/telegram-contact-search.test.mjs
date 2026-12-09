@@ -52,6 +52,58 @@ async function connect(saved = () => [], dialogStore, options = {}, wrapInvoke, 
   return {client,me,calls,session}
 }
 
+test('sender badges follow Telegram send failures and trusted service updates for that account only', async t => {
+  let time = 50_000
+  const db = openJobs(':memory:', 'operator', () => assert.fail('no live transport'), () => time)
+  db.addAccount('another')
+  let failure
+  const { session, client } = await connect(() => [{ chatId: 201, direct: true }],
+    { accountNotice: notice => db.recordAccountNotice('operator', notice) }, {}, invoke => req => {
+      if (req._ === 'sendMessage') throw failure
+      return invoke(req)
+    })
+  t.after(async () => { await session.close(); await db.close() })
+  const badges = () => db.summary().accounts.map(account => account.notice)
+  const failSend = async message => {
+    failure = new Error(message)
+    await assert.rejects(session.sendFirst(session.activeDialog('201'), 'test'), failure)
+  }
+  const notify = (type, text) => client.emit('update', { _: 'updateServiceNotification', type,
+    content: { _: 'messageText', text: { text } } })
+  const receive = (chat, sender, text, extra) => client.emit('update', { _: 'updateNewMessage', message: {
+    id: 42, chat_id: chat, sender_id: { _: 'messageSenderUser', user_id: sender },
+    is_outgoing: false, content: { _: 'messageText', text: { text } }, ...extra,
+  } })
+  const officialText = 'Your messages were reported as spam.'
+  receive(201, 201, officialText)
+  receive(201, 777000, officialText)
+  receive(777000, 777000, officialText, { forward_info: {} })
+  notify('announcement', 'Your login code is 12345.')
+  for (const code of ['USER_IS_BLOCKED', 'USER_PRIVACY_RESTRICTED', 'USER_BANNED_IN_CHANNEL', 'SLOWMODE_WAIT_10']) await failSend(code)
+  assert.deepEqual(badges(), [null, null])
+  await failSend('PEER_FLOOD')
+  assert.deepEqual(badges(), ['spam', null])
+  await failSend('USER_RESTRICTED')
+  assert.deepEqual(badges(), ['blocked', null])
+  await failSend('FLOOD_WAIT_12')
+  assert.deepEqual(badges(), ['warning', null])
+  time += 12_000
+  assert.deepEqual(badges(), [null, null])
+  client.emit('update', { _: 'updateMessageSendFailed', error: { code: 420, message: 'FROZEN_METHOD_INVALID' },
+    message: { id: 20, chat_id: 201, is_outgoing: true, content: { _: 'messageText', text: { text: 'test' } } } })
+  assert.deepEqual(badges(), ['blocked', null])
+  client.emit('update', { _: 'updateFreezeState', is_frozen: false })
+  receive(777000, 777000, officialText)
+  assert.deepEqual(badges(), ['spam', null])
+  client.emit('update', { _: 'updateFreezeState', is_frozen: true })
+  notify('warning', 'Правила отправки изменились.')
+  assert.deepEqual(badges(), ['blocked', null])
+  client.emit('update', { _: 'updateFreezeState', is_frozen: false })
+  assert.deepEqual(badges(), ['warning', null])
+  notify('notice', 'Your account is no longer restricted.')
+  assert.deepEqual(badges(), [null, null])
+})
+
 test('attachment sends validate the complete draft, preserve order and only retry undelivered files', async t => {
   const uploads = mkdtempSync(join(tmpdir(), 'crm-attachment-sends-'))
   t.after(() => rmSync(uploads, { recursive: true, force: true }))
