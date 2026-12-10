@@ -6,6 +6,7 @@ import { createLocalClient } from './tdlib.mjs'
 import { createAccountEmoji } from './custom-emoji.mjs'
 import { noticeFromError, noticeFromUpdate } from './account-notice.mjs'
 import { avatarFile, checkDirectContact, downloadCurrentFile, isMissingChat, openTestDialog, operatorIdentity, operatorProfile, searchPeople } from './conversation.mjs'
+import { createStageFolders } from './stage-folders.mjs'
 import { readDraft } from '../../src/telegram/text-links.mjs'
 
 const maxPhotoBytes = 5 * 1024 * 1024
@@ -124,6 +125,26 @@ export async function confirmDialogSend(dialog, submit, confirmations, recordSen
   } finally { clearTimeout(timer); confirmations.delete(confirm) }
 }
 
+export async function sendAttachmentGroups(files, mode, submit, beforeNextGroup) {
+  let start = 0
+  try {
+    for (let end = 1; end <= files.length; end++) {
+      // Documents and photos must be in separate Telegram albums.
+      if (mode === 'grouped' && end < files.length && files[start].photo === files[end].photo) continue
+      if (start && beforeNextGroup) await beforeNextGroup()
+      await submit(files.slice(start, end), start === 0)
+      start = end
+    }
+  } catch (error) {
+    const delivered = files.slice(0, start).map((_, i) => i)
+    for (const index of error.confirmedIndexes ?? []) delivered.push(start + index)
+    if (!delivered.length) throw error
+    const problem = invalid(`Доставлено вложений: ${delivered.length} из ${files.length}. ${publicTelegramError(error)}`)
+    problem.sentAttachmentIndexes = delivered
+    throw problem
+  }
+}
+
 export function createTestSession(settings, storedDialogs = () => [], storedStatuses = () => new Map(), recordSent = () => {}, onIdentity, createDriver = createLocalClient, dialogStore = {}) {
   let phase = settings.ready ? 'idle' : 'setup'
   let verifiedId
@@ -140,6 +161,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   let generation = 0
   let driver
   let accountEmoji
+  let stageFolders
   let dialogs = []
   let starting
   let retryTimer
@@ -276,6 +298,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         }
         for (const [id, entry] of pendingIncoming) void discoverIncoming(client, id, entry)
         for (const id of returnedChats) restoreReturnedChat(client, id)
+        stageFolders?.sync()
         void checkLocallyHidden(client)
         break
       }
@@ -358,6 +381,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       if (verifiedId) dialogStore.accountNotice?.(notice)
       else pendingNotices.set(['frozen', 'unfrozen'].includes(notice.kind) ? 'freeze' : 'notice', notice)
     }
+    stageFolders?.update(update)
     accountEmoji?.update(update)
     if (update._ === 'updateAuthorizationState') {
       void authorize(client, update.authorization_state).catch(error => {
@@ -420,6 +444,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     const current = driver
     driver = undefined
     accountEmoji = undefined
+    stageFolders = undefined
     verifiedId = undefined
     self = undefined
     opening.clear()
@@ -452,6 +477,18 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       driver = created
       const { client } = driver
       accountEmoji = createAccountEmoji(client, () => assertCurrent(client))
+      if (settings.inboxPeer || settings.emptyInbox || dialogStore.remember) {
+        stageFolders = createStageFolders(client, () => driver?.client === client && isReady(), async (id, stillMember) => {
+          if (id === verifiedId || removedIds.has(id) || dialogs.some(item => item.id === id)) return
+          let dialog
+          try { dialog = await openTestDialog(client, verifiedId, '', '', id) }
+          catch (error) {
+            if (isMissingChat(error) || error.code === 'TEST_CHAT_INVALID' || error.code === 'TEST_CHAT_NOT_FOUND') return
+            throw error
+          }
+          if (stillMember() && !removedIds.has(id)) await attachDialog(client, dialog)
+        })
+      }
       client.on('error', error => { if (driver?.client === client && authState !== 'authorizationStateClosed') fail(error) })
       client.on('close', () => {
         if (driver?.client === client) void authorize(client, { _: 'authorizationStateClosed' })
@@ -524,26 +561,9 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       throw error
     }
   }
-  async function sendPrepared(target, text, files, mode, replyToId, beforeNextGroup) {
-    let start = 0
-    try {
-      for (let end = 1; end <= files.length; end++) {
-        // Documents and photos must be in separate Telegram albums.
-        if (mode === 'grouped' && end < files.length && files[start].photo === files[end].photo) continue
-        if (start && beforeNextGroup) await beforeNextGroup()
-        await confirmedSend(target, () => target.sendAttachments(
-          files.slice(start, end), start === 0 ? text : '', start === 0 ? replyToId : undefined,
-        ))
-        start = end
-      }
-    } catch (error) {
-      const delivered = files.slice(0, start).map((_, i) => i)
-      for (const index of error.confirmedIndexes ?? []) delivered.push(start + index)
-      if (!delivered.length) throw error
-      const problem = invalid(`Доставлено вложений: ${delivered.length} из ${files.length}. ${publicTelegramError(error)}`)
-      problem.sentAttachmentIndexes = delivered
-      throw problem
-    }
+  function sendPrepared(target, text, files, mode, replyToId, beforeNextGroup) {
+    return sendAttachmentGroups(files, mode, (group, first) => confirmedSend(target, () =>
+      target.sendAttachments(group, first ? text : '', first ? replyToId : undefined)), beforeNextGroup)
   }
   function isBatchAuthor(dialog) {
     return profiles.has(dialog.id) || dialogStore.isBatchAuthor?.(dialog.id, dialog.usernames) === true
@@ -596,6 +616,13 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         if (driver && authState === 'authorizationStateReady') await driver.client.invoke({ _: 'logOut' })
       } finally { await close() }
     },
+    async readChatFolderCatalog() {
+      const client = readyClient()
+      const state = await client.invoke({ _: 'getCurrentState' })
+      assertCurrent(client)
+      const update = state.updates.find(event => event._ === 'updateChatFolders')
+      return { accountId: verifiedId, folders: update?.chat_folders.map(folder => ({ id: folder.id, title: folder.name.text.text })) ?? null }
+    },
     connectedDialogs: () => [...dialogs],
     unreadBatchMessages: () => phase === 'ready'
       ? dialogs.reduce((total, dialog) => total + (dialog.unreadCount && isBatchAuthor(dialog) ? dialog.unreadCount : 0), 0)
@@ -612,7 +639,8 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         error: errorText,
         messages: [],
         ...dialogs[0]?.snapshot(),
-        dialogs: dialogs.map(item => ({ ...item.snapshot(), profile: profiles.get(item.id), classification: statuses.get(String(item.id)),
+        stageFolders: phase === 'ready' ? stageFolders?.snapshot() : undefined,
+        dialogs: dialogs.map(item => ({ ...item.snapshot(), folderIds: stageFolders?.idsFor(item.id), profile: profiles.get(item.id), classification: statuses.get(String(item.id)),
           batchCopies: copies?.get(item.id),
           oldAccount: oldContacts.has(item.id) && !isBatchAuthor(item) })),
       }
@@ -805,8 +833,17 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         throw invalid('Подтвердите отправку тестового сообщения.', 'TEST_CONFIRMATION_REQUIRED')
       }
       if (phase !== 'ready' || !dialogs.length) throw invalid('Сначала подключите тестовый диалог.')
-      const target = settings.inboxPeer || settings.emptyInbox ? dialogs.find(item => String(item.id) === draft.chatId) : dialogs[0]
+      const folderSelection = draft.folderIds === undefined ? draft.folderId : draft.folderIds
+      const target = folderSelection !== undefined || settings.inboxPeer || settings.emptyInbox ? dialogs.find(item => String(item.id) === draft.chatId) : dialogs[0]
       if (!target) throw invalid('Выберите подключённый чат перед отправкой.', 'TEST_CHAT_INVALID')
+      if (folderSelection !== undefined) {
+        const client = readyClient()
+        const chat = await client.invoke({ _: 'getChat', chat_id: target.id })
+        assertCurrent(client)
+        if (!stageFolders?.validate(chat, folderSelection, draft.folderLabel)) {
+          return { ...this.snapshot(), skippedFolderRecipient: true }
+        }
+      }
       const text = typeof draft.text === 'string' ? draft.text.trim() : ''
       if (draft.files !== undefined) {
         const mode = draft.attachmentMode === undefined ? 'grouped' : draft.attachmentMode

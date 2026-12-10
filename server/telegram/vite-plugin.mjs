@@ -13,6 +13,8 @@ import { readDraft } from '../../src/telegram/text-links.mjs'
 import { pastedEmojis } from './paste-emojis.mjs'
 
 const apiPrefix = '/api/telegram-test'
+const simulationActions = new Set(['assign-batch', 'open-batch-chats', 'start-assigned', 'control', 'stop-all', 'qa-skip-rest',
+  'send', 'view', 'chat-status', 'pinned-messages', 'message-options', 'emoji-catalog', 'emoji-resolve', 'emojis', 'paste-emojis'])
 const maxBodyBytes = 7 * 1024 * 1024
 
 function json(response, status, payload) {
@@ -69,15 +71,17 @@ async function readBody(request) {
   return body
 }
 
-export function telegramTestPlugin(env, createSession = createTestSession) {
-  const settings = readTelegramSettings(env)
-  const workspaceMode = Boolean(env.CRM_TELEGRAM_INBOX_PEER && settings.account)
+export function telegramTestPlugin(env, createSession = createTestSession, qa) {
+  const settings = qa ? { account: qa.accounts[0].account, ready: true } : readTelegramSettings(env)
+  const workspaceMode = Boolean(qa || (env.CRM_TELEGRAM_INBOX_PEER && settings.account))
   // Vite can configure the replacement before shutting down the old server.
   const devServers = []
   let closePreview
   function attach(server) {
     const sessions = new Map()
-    const dir = join(process.env.LOCALAPPDATA || homedir(), 'SearchBlogers', 'Workspace')
+    const simulation = qa?.open()
+    if (qa && !simulation) throw new Error('Не удалось запустить симулятор QA.')
+    const dir = simulation ? simulation.directory : join(process.env.LOCALAPPDATA || homedir(), 'SearchBlogers', 'Workspace')
     let jobs, timer
     let loadedBatches = []
     let catalogRead
@@ -91,7 +95,8 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
       return { ...config, emptyInbox: name !== settings.account, account: name, accountId: identity?.user_id, label: identity?.label, sessionKey: identity?.session_key || name }
     }
     function buildSession(config, enroll) {
-      const session = createSession(config, () => jobs?.savedDialogs(config.account) ?? [], () => jobs?.chatStatuses(config.account) ?? new Map(),
+      const factory = simulation ? simulation.session : createSession
+      const session = factory(config, () => jobs?.savedDialogs(config.account) ?? [], () => jobs?.chatStatuses(config.account) ?? new Map(),
         (chatId, messageId, text) => { if (workspaceMode) workspace().recordFirst(config.account, chatId, messageId, text) },
         user => {
           if (config.pairing) return enroll(config, user)
@@ -120,7 +125,7 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
       if (!sessions.has(name)) sessions.set(name, buildSession(operatorConfig(name)))
       return sessions.get(name)
     }
-    const pairing = createAccountPairing(
+    const pairing = simulation ? null : createAccountPairing(
       (key, enroll) => buildSession({ ...settings, account: '', recipient: '', inboxPeer: '', contactName: '', emptyInbox: true, sessionKey: key, pairing: true }, enroll),
       (config, session, user) => registerPairedAccount(workspace(), sessions, operatorConfig, config, session, user),
       removePairingFiles,
@@ -130,8 +135,13 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
       if (!workspaceMode) throw inputError('Рабочая область доступна в локальной CRM.')
       if (!jobs) {
         mkdirSync(dir, { recursive: true })
-        jobs = openJobs(join(dir, 'queues.sqlite'), settings.account, sessionFor)
-        timer = setInterval(jobs.tick, 1000)
+        jobs = openJobs(join(dir, 'queues.sqlite'), settings.account, sessionFor, simulation?.now)
+        for (const card of simulation?.accounts ?? []) {
+          jobs.saveIdentity(card.account, { id: card.id, label: card.label, usernames: [card.label.replace(/^@/, '').toLowerCase()] })
+        }
+        timer = setInterval(() => {
+          if (!simulation || loadedBatches.length) return jobs.tick()
+        }, 1000)
         timer.unref()
         isBatchAuthor = jobs.batchMembership(loadedBatches)
       }
@@ -160,13 +170,14 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
           if (label) void sessionFor(name).connect()
         }
       }
-      const accounts = data.accounts.map(row => {
+      const rows = simulation ? simulation.accounts.map(card => data.accounts.find(row => row.name === card.account)) : data.accounts
+      const accounts = rows.map(row => {
         const session = sessions.get(row.name)
         return { ...row, ready: Boolean(session?.isReady()), phase: session?.loginState().phase ?? 'idle',
           profile: session?.ownProfile(), unreadMessages: session?.unreadBatchMessages() ?? 0 }
       })
       const unreadMessages = accounts.reduce((total, row) => total + row.unreadMessages, 0)
-      return { ...data, primary: settings.account, accounts, unreadMessages }
+      return { ...data, primary: settings.account, accounts, unreadMessages, ...(simulation && { simulationOffset: simulation.offset }) }
     }
     server.middlewares.use(async (request, response, next) => {
       const route = request.url?.split('?')[0] ?? ''
@@ -186,7 +197,12 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
           return json(response,200,batches.filter(b => b.number >= 35).sort((a,b) => a.number-b.number)
             .map(b => ({ number:b.number, count:b.contacts.length })))
         }
+        if (simulation && requested && !simulation.accounts.some(card => card.account === requested)) throw inputError('Аккаунт отсутствует на стенде.')
         if (workspaceMode && !workspace().accounts().some(item => item.name === (requested || settings.account))) throw inputError('Аккаунт не найден.')
+        if (request.method === 'GET' && route === apiPrefix + '/chat-folders') {
+          if (!requested) throw inputError('Выберите подключённый аккаунт.')
+          return json(response, 200, await sessionFor(requested).readChatFolderCatalog())
+        }
       } catch (error) { return json(response,400,{ error: publicTelegramError(error) }) }
       const name = requested || settings.account
       const session = sessionFor(name)
@@ -208,7 +224,10 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
         }
       }
 
+      const key = route.slice(apiPrefix.length + 1)
+      if (simulation && !simulationActions.has(key)) return json(response, 403, { error: 'Это действие Telegram недоступно на стенде.' })
       const actions = {
+        ...(simulation && { 'qa-skip-rest': () => { simulation.skipRest(workspace().summary().jobs); return overview() } }),
         'emoji-catalog': () => session.emojiCatalog(),
         'emoji-set': body => session.emojiSet(body.id),
         'emoji-remove-set': body => {
@@ -216,7 +235,7 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
           return session.removeEmojiSet(body)
         },
         'emoji-resolve': body => session.resolveEmojis(body.ids),
-        'paste-emojis': async body => ({ emojis: origin === 'http://' + request.headers.host && request.headers['x-crm-paste'] === '1'
+        'paste-emojis': async body => ({ emojis: !simulation && origin === 'http://' + request.headers.host && request.headers['x-crm-paste'] === '1'
           ? await pastedEmojis(body.digest, body.length) : [] }),
         connect: () => session.connect(),
         password: body => session.password(body.password),
@@ -325,7 +344,6 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
           return overview()
         },
       }
-      const key = route.slice(apiPrefix.length + 1)
       const action = Object.hasOwn(actions,key) ? actions[key] : undefined
       if (request.method !== 'POST' || !action) return json(response, 404, { error: 'Действие не найдено.' })
       if (!origin || !request.headers['content-type']?.startsWith('application/json')) {
@@ -353,11 +371,11 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
       clearInterval(timer)
       if (jobs) jobs.stopDistribution(jobs.summary().distribution?.id)
       try {
-        const results = await Promise.allSettled([pairing.close(), ...Array.from(sessions.values(), session => session.close())])
+        const results = await Promise.allSettled([pairing?.close(), ...Array.from(sessions.values(), session => session.close())])
         const failure = results.find(result => result.status === 'rejected')
         if (failure) throw failure.reason
       } finally {
-        await jobs?.close()
+        try { await jobs?.close() } finally { simulation?.close() }
       }
     }
   }

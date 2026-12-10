@@ -9,6 +9,10 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
+    "qa:accounts": "node server/qa-roster.mjs",
+    "qa": "vite --mode qa",
+    "build:qa": "vue-tsc -b && vite build --mode qa",
+    "preview:qa": "vite preview --mode qa",
     "build:demo": "vue-tsc -b && vite build --mode demo --base=./",
     "preview": "vite preview"
   },

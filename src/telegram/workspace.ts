@@ -12,7 +12,7 @@ export type Distribution = {
   result: { processed: number; replies: number; untracked: number; failed: number; offline: string[]; migrated: string[]; stopped: boolean }
 }
 export type BatchAssignment = { account: string; batch: number }
-export type Workspace = { distribution?: Distribution | null; primary: string; accounts: Operator[]; jobs: Campaign[]; sentBatches: number[]; assignments?: BatchAssignment[]; unreadMessages: number }
+export type Workspace = { simulationOffset?: number; distribution?: Distribution | null; primary: string; accounts: Operator[]; jobs: Campaign[]; sentBatches: number[]; assignments?: BatchAssignment[]; unreadMessages: number }
 export type OpenedBatch = { number: number; chatIds: string[]; unavailable: number }
 export type BatchOption = { number: number; count: number }
 

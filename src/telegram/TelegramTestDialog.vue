@@ -48,10 +48,8 @@ const groupBusy = ref(false)
 const chatList = ref<HTMLElement>()
 const { selected, toggle, down, move, end, selectAllKey } = useChatSelection(chatList)
 const legacyStatuses = useLocalStorage<Record<string, ChatStatus>>('hello-crm-telegram-status', {})
-const filterLabels = { all: 'Все', archive: 'В архиве', new: 'Новые', waiting: 'Ждём ответа', interested: 'Интересно', declined: 'Отказ', review: 'Уточнить' } as const
-const filterRows = [['all', 'new', 'waiting'], ['interested', 'declined', 'review', 'archive']] as const
-const category = ref<keyof typeof filterLabels>('all')
-const archived = computed(() => category.value === 'archive')
+const category = ref('Все')
+const folderNotice = ref('')
 const sorting = computed(() => !!props.accounts?.find(account => account.name === props.operator)?.autoDistribute)
 const changingDistribution = ref(false)
 const sortError = ref('')
@@ -61,37 +59,30 @@ const accountChats = computed(() => {
   const ids = batchIds.value
   return ids ? chats.filter(chat => ids.has(chat.id)) : chats
 })
-const folderChats = computed(() => accountChats.value.filter(chat =>
-  (props.openedBatch && category.value === 'all') || Boolean(chat.archived) === archived.value).sort((a, b) => {
-  const first = a.pinOrder || ''
-  const second = b.pinOrder || ''
-  // TDLib orders are 64-bit decimal strings, larger values appear first.
-  return second.length - first.length || second.localeCompare(first)
+const folderTabs = computed(() => (state.value?.stageFolders ?? []).map(folder => {
+  const ids = folder.ids ?? (folder.id === null ? [] : [folder.id])
+  const chats = (state.value?.dialogs ?? []).filter(chat => chat.folderIds?.some(id => ids.includes(id)))
+  return { ...folder, ids, chats, count: chats.length }
 }))
+const activeFolder = computed(() => folderTabs.value.find(folder => folder.label === category.value))
+const visibleChats = computed(() => {
+  const chats = category.value === 'Все' ? accountChats.value : activeFolder.value?.chats ?? []
+  return [...chats].sort((a, b) => {
+    const first = a.pinOrder || '', second = b.pinOrder || ''
+    return second.length - first.length || second.localeCompare(first)
+  })
+})
 function manualStatus(chat: TelegramChat) {
   return chat.classification?.manual ?? legacyStatuses.value[(props.operator || '') + '/' + chat.id]
 }
 function statusOf(chat: TelegramChat): ChatStatus {
   return manualStatus(chat) ?? chat.classification?.automatic ?? 'new'
 }
-const counts = computed(() => {
-  const result = { all: 0, archive: 0, waiting: 0, interested: 0, declined: 0, review: 0, new: 0 }
-  for (const chat of accountChats.value) {
-    if (chat.archived) {
-      result.archive++
-      if (props.openedBatch) result.all++
-    }
-    else {
-      result.all++
-      result[statusOf(chat)]++
-    }
-  }
-  return result
-})
-const visibleChats = computed(() => category.value === 'all' || archived.value ? folderChats.value : folderChats.value.filter(chat => statusOf(chat) === category.value))
 function filterChats(value: typeof category.value) {
   if (busy.value || groupBusy.value) return
   category.value = value
+  folderNotice.value = ''
+  if (value !== 'Все' && props.openedBatch) emit('showAll')
   clearChatSelection()
 }
 function clearChatSelection() {
@@ -310,7 +301,7 @@ function stopPolling() {
 
 watch(() => props.openedBatch, batch => {
   if (batch) {
-    category.value = 'all'
+    category.value = 'Все'
     clearChatSelection()
     void refresh()
   }
@@ -359,7 +350,7 @@ async function openContact(contact: TelegramContact) {
     }
     end()
     selected.value.clear()
-    category.value = chat.archived ? 'archive' : 'all'
+    category.value = 'Все'
     switchChat(chatId)
     await update(next)
   } finally { busy.value = false }
@@ -631,18 +622,19 @@ async function send() {
           :visible="visible" :disabled="busy || groupBusy" :open-contact="openContact" />
         <Button v-if="activeChat" variant="outline" size="icon" class="size-10 shrink-0 rounded-2xl lg:hidden" aria-label="Карточка автора" title="Карточка автора" @click="profileOpen = true"><ContactRound /></Button>
       </div>
-      <div v-if="state?.phase === 'ready'" role="group" aria-label="Категории диалогов" class="chat-panel flex shrink-0 flex-wrap items-start gap-1.5 rounded-[16px] bg-muted/55 px-[13px] py-4 dark:bg-card/[0.32]">
-        <div v-for="row in filterRows" :key="row[0]" class="flex max-w-full flex-wrap items-center gap-1.5">
-          <Button v-for="id in row" :key="id" type="button" size="sm" variant="outline"
-            :aria-pressed="category === id" :disabled="busy || groupBusy" @click="filterChats(id)"
-            class="h-8 rounded-full border bg-background px-3 text-xs leading-[18px] font-medium shadow-none dark:border-white/10 dark:aria-pressed:border-transparent aria-pressed:border-transparent aria-pressed:bg-action-primary aria-pressed:text-action-primary-foreground dark:bg-background dark:aria-pressed:bg-action-primary">
-            {{ filterLabels[id] }} {{ counts[id] }}
-          </Button>
-        </div>
+      <div v-if="state?.phase === 'ready'" role="group" aria-label="Папки диалогов" class="chat-panel flex shrink-0 flex-wrap items-start gap-1.5 rounded-[16px] bg-muted/55 px-[13px] py-4 dark:bg-card/[0.32]">
+        <Button v-for="tab in [{ label: 'Все', count: accountChats.length, status: 'ready' }, ...folderTabs]" :key="tab.label"
+          type="button" size="sm" variant="outline" :aria-pressed="category === tab.label"
+          :disabled="busy || groupBusy" @click="filterChats(tab.label)"
+          class="h-8 rounded-full border bg-background px-3 text-xs leading-[18px] font-medium shadow-none dark:border-white/10 dark:aria-pressed:border-transparent aria-pressed:border-transparent aria-pressed:bg-action-primary aria-pressed:text-action-primary-foreground dark:bg-background dark:aria-pressed:bg-action-primary">
+          {{ tab.label }} {{ tab.status === 'ready' ? tab.count : tab.status === 'loading' ? '…' : '—' }}
+        </Button>
       </div>
       <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-        <h2 class="flex items-center gap-3 text-base"><span class="text-muted-foreground">{{ openedBatch ? 'Пачка №' + openedBatch.number : archived ? 'Архив' : 'Чаты' }}</span><span v-if="state?.phase === 'ready'" class="tabular-nums">{{ folderChats.length }}</span></h2>
-        <Button v-if="openedBatch" size="sm" variant="ghost" :disabled="busy || groupBusy" @click="filterChats('all'); emit('showAll')">Все чаты</Button>
+        <h2 class="flex items-center gap-3 text-base"><span class="text-muted-foreground">{{ openedBatch ? 'Пачка №' + openedBatch.number : activeFolder?.label || 'Чаты' }}</span><span v-if="state?.phase === 'ready'" class="tabular-nums">{{ visibleChats.length }}</span></h2>
+        <Button v-if="openedBatch" size="sm" variant="ghost" :disabled="busy || groupBusy" @click="filterChats('Все'); emit('showAll')">Все чаты</Button>
+        <Button v-if="activeFolder?.status === 'ready' && visibleChats.length" size="sm" variant="ghost"
+          :disabled="busy || groupBusy" @click="selected = new Set(visibleChats.map(chat => chat.id))">Выбрать все</Button>
         <button v-if="operator" hidden type="button" role="switch" :aria-checked="sorting" :aria-busy="changingDistribution"
           class="ml-auto inline-flex items-center gap-2 rounded-md text-sm focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 md:gap-3"
           :disabled="changingDistribution || (!sorting && state?.phase !== 'ready')" @click="distribute">
@@ -655,6 +647,11 @@ async function send() {
         </button>
       </div>
       <p v-if="openedBatch?.unavailable" role="status" class="text-xs text-muted-foreground">Недоступных контактов в пачке: {{ openedBatch.unavailable }}</p>
+      <p v-if="activeFolder && activeFolder.status !== 'ready'" role="status" class="text-xs text-muted-foreground">
+        {{ activeFolder.status === 'missing' ? 'Telegram пока не передал эту папку для выбранного аккаунта.' : activeFolder.status === 'error' ? 'Не удалось загрузить папку. CRM повторит попытку.' : 'Загружаем папку из Telegram…' }}
+      </p>
+      <p v-else-if="activeFolder && !visibleChats.length" role="status" class="text-xs text-muted-foreground">В папке пока нет личных диалогов.</p>
+      <p v-if="folderNotice" role="status" class="text-xs text-muted-foreground">{{ folderNotice }}</p>
       <p v-if="sortError" role="alert" class="text-xs text-destructive">{{ sortError }}</p>
       <div ref="chatList" role="group" aria-label="Список чатов" class="chat-panel flex max-h-[17dvh] min-h-0 select-none flex-col overflow-y-auto overscroll-contain rounded-2xl bg-muted/45 md:max-h-none md:flex-1 dark:bg-card/45"
         @pointerdown="down" @pointermove="move" @pointerup="end" @pointercancel="end" @lostpointercapture="end"
@@ -673,7 +670,7 @@ async function send() {
     <section class="relative flex min-h-0 min-w-0 flex-col gap-3 md:gap-4" aria-label="Переписка в Telegram">
       <slot name="navigation" />
       <ChatBody />
-      <ChatGroupActions v-if="visible || groupBusy" :chats="chosen" :operator="operator" :archived="archived"
+      <ChatGroupActions v-if="visible || groupBusy" :chats="chosen" :operator="operator" :archived="chosen.length > 0 && chosen.every(chat => chat.archived)" :folder="activeFolder" @notice="folderNotice = $event"
         @clear="selected.clear()" @remove="askToDelete(chosen, true)" @done="groupDone" @busy="groupBusy=$event" />
     </section>
     <aside v-if="activeChat" aria-label="Карточка автора" class="chat-panel hidden min-h-0 overflow-y-auto rounded-2xl bg-muted/45 py-2 lg:block dark:bg-card/50">

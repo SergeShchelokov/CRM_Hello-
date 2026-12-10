@@ -6,10 +6,10 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { attachmentError } from '../quickReplies'
 import MessageComposer from '../MessageComposer.vue'
 import { readDraft } from './text-links.mjs'
-import { attachmentPayload, PartialAttachmentError, telegramTestRequest, type AttachmentMode, type TelegramChat, type TelegramTestState } from './api'
+import { attachmentPayload, PartialAttachmentError, telegramTestRequest, type AttachmentMode, type TelegramChat, type TelegramStageFolder, type TelegramTestState } from './api'
 
-const props = defineProps<{ chats: TelegramChat[]; operator?: string; archived: boolean }>()
-const emit = defineEmits<{ clear: []; remove: []; done:[string,TelegramTestState]; busy:[boolean] }>()
+const props = defineProps<{ chats: TelegramChat[]; operator?: string; archived: boolean; folder?: TelegramStageFolder }>()
+const emit = defineEmits<{ clear: []; remove: []; notice: [string]; done:[string,TelegramTestState]; busy:[boolean] }>()
 const open=ref(false)
 const text=ref('')
 const files=ref<File[]>([])
@@ -22,7 +22,7 @@ let stopped=false
 let wake:(()=>void)|undefined
 const canSend = computed(() => {
   const visible = readDraft(text.value.trim()).text
-  return Boolean(!attachmentError(files.value, true) && props.chats.length && (visible.trim() || files.value.length) && visible.length <= (files.value.length ? 1024 : 4096))
+  return Boolean((!props.folder || props.folder.status === 'ready') && !attachmentError(files.value, true) && props.chats.length && (visible.trim() || files.value.length) && visible.length <= (files.value.length ? 1024 : 4096))
 })
 function stop() { stopped=true; wake?.() }
 onBeforeUnmount(stop)
@@ -36,6 +36,8 @@ function delay() {
 async function apply(action:'send'|'archive') {
   if(running.value || !props.chats.length || (action==='send' && !canSend.value)) return
   const roster=[...props.chats], operator=props.operator, archive=!props.archived, draft=text.value.trim()
+  const folder = props.folder
+  let skipped = 0
   running.value=true;emit('busy',true);stopped=false;error.value='';progress.value=''
   try {
     const originals = [...files.value]
@@ -46,9 +48,13 @@ async function apply(action:'send'|'archive') {
       const next = action === 'archive'
         ? await telegramTestRequest('archive', { chatId: chat.id, archived: archive }, operator)
         : await sendToChat(chat.id)
+      if (next.skippedFolderRecipient) {
+        skipped++
+        emit('notice', 'Пропущено после изменения папки «' + folder?.label + '»: ' + skipped)
+      }
       partial.delete(chat.id)
       emit('done',chat.id,next)
-      if(action==='send' && !stopped && index+1<roster.length) await delay()
+      if(action==='send' && !next.skippedFolderRecipient && !stopped && index+1<roster.length) await delay()
     }
     async function sendToChat(chatId: string) {
       const delivered = partial.get(chatId)
@@ -63,6 +69,7 @@ async function apply(action:'send'|'archive') {
       if (!pending.length && !caption) return telegramTestRequest(undefined, {}, operator)
       try {
         return await telegramTestRequest('send', {
+          ...(folder ? { folderId: folder.id, folderIds: folder.ids, folderLabel: folder.label } : {}),
           chatId, text: caption, files: pending.map(item => item.upload), attachmentMode: attachmentMode.value, confirmed: 'yes',
         }, operator)
       } catch (cause) {
@@ -99,7 +106,7 @@ function dialogOpen(value:boolean) {if(!running.value) open.value=value}
   <Dialog :open="open" @update:open="dialogOpen">
     <DialogContent class="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
       <DialogHeader><DialogTitle>Сообщение выбранным чатам</DialogTitle>
-        <DialogDescription>От @{{ operator }} · Получателей: {{ chats.length }}</DialogDescription>
+        <DialogDescription>От @{{ operator }} <template v-if="folder">· {{ folder.label }} </template>· Получателей: {{ chats.length }}</DialogDescription>
       </DialogHeader>
       <p class="max-h-20 overflow-y-auto text-xs text-muted-foreground">{{ chats.map(c=>c.recipient).join(', ') }}</p>
       <MessageComposer v-model:text="text" v-model:images="files" v-model:attachment-mode="attachmentMode" compact :operator="operator" :disabled="running" label="Общее сообщение">

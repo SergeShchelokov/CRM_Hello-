@@ -41,6 +41,7 @@ type Draft = { text: string; images: File[] }
 type BulkResult = { lead: Lead; skippedReason?: string }
 type BulkRun = Draft & { mode: SendMode; targets: Lead[]; results: BulkResult[]; stopped?: boolean }
 
+const simulation = import.meta.env.MODE === 'qa'
 const publicDemo = import.meta.env.MODE === 'demo'
 const inboxOnly = Boolean(import.meta.env.CRM_INBOX_ONLY)
 const theme = useColorMode({ initialValue: 'dark', storageKey: 'hello-crm-theme' })
@@ -107,7 +108,7 @@ const readyBatches = computed(() => {
 const leads = computed(() => workingLeads.value.filter(lead => !lead.excluded))
 const showAnalytics = false
 const AnalyticsView = defineAsyncComponent(() => import('./AnalyticsView.vue'))
-const activeTab = shallowRef(inboxOnly ? 'chats' : 'batches')
+const activeTab = shallowRef(inboxOnly && !simulation ? 'chats' : 'batches')
 watch(activeTab, tab => { if (tab !== 'chats') openedBatch.value = undefined })
 const wideInbox = useMediaQuery('(min-width: 64rem)')
 const navigation = ref<HTMLElement>()
@@ -506,6 +507,7 @@ function checkedDate(value: string) {
 
 <template>
   <Tabs v-model="activeTab" :class="{ 'chat-workspace': inboxOnly }" class="flex h-dvh flex-col gap-0 overflow-hidden bg-background text-foreground">
+    <div v-if="simulation" class="shrink-0 border-b px-3 py-1 text-center text-xs font-medium text-muted-foreground">АгентQA · Имитация отправки</div>
     <Teleport :to="navigationTarget || 'body'" :disabled="!navigationTarget">
     <header ref="navigation" :class="inboxOnly
       ? ['chat-navigation grid h-16 min-w-0 shrink-0 grid-cols-[minmax(0,1fr)_minmax(0,max-content)_minmax(2.5rem,1fr)] items-center gap-x-2', !navigationTarget && 'mx-2 mt-2 sm:mx-3']

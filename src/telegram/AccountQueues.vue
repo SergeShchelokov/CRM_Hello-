@@ -31,7 +31,13 @@ const assignedTo = computed(() => new Map(assignments.value.map(row => [row.batc
 const sentBatches = computed(() => new Set(props.workspace.sentBatches ?? []))
 function isActive(job: Campaign) { return job.state === 'running' || job.state === 'paused' }
 const active = computed(() => props.workspace.jobs.filter(isActive))
-const now = useTimestamp({ scheduler: update => useIntervalFn(update, 1000) })
+const clock = useTimestamp({ scheduler: update => useIntervalFn(update, 1000) })
+const now = computed(() => clock.value + (props.workspace.simulationOffset ?? 0))
+const canSkipRest = computed(() => props.workspace.simulationOffset !== undefined &&
+  active.value.some(job => job.state === 'running' && job.cooldownUntil > now.value))
+function skipRest() {
+  void act(async () => { await workspaceRequest('qa-skip-rest', {}); emit('changed') })
+}
 const stopRequest = ref<{ campaignIds: number[]; assignments: BatchAssignment[] }>()
 const queuedBatches = computed(() => new Set(active.value.map(job => job.batch)))
 const text = ref('')
@@ -154,6 +160,7 @@ function unassign(name:string, previous:number) {
       <div class="account-heading flex shrink-0 flex-wrap items-start justify-between gap-2">
         <h2 class="text-xl font-medium leading-6">Аккаунты</h2>
         <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <Button v-if="canSkipRest" size="sm" variant="outline" :disabled="busy" @click="skipRest">Пропустить паузу</Button>
           <Dialog :open="!!stopRequest" @update:open="showStopDialog">
             <DialogTrigger as-child>
               <Button size="sm" variant="outline" :disabled="busy || (!active.length && !assignments.length)">Остановить все</Button>
@@ -170,7 +177,7 @@ function unassign(name:string, previous:number) {
               </DialogFooter>
             </DialogContent>
           </Dialog>
-          <AddTelegramAccount @changed="emit('changed')" />
+          <AddTelegramAccount v-if="workspace.simulationOffset === undefined" @changed="emit('changed')" />
         </div>
       </div>
       <div class="min-h-0 space-y-4 overflow-y-auto overscroll-contain">

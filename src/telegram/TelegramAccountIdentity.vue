@@ -17,6 +17,7 @@ const status = computed(() => {
   if (props.phase !== 'ready') return props.phase === 'error' ? 'Нет подключения' : 'Требуется вход'
   const value = props.profile?.status
   switch (value?._) {
+    case 'qaSimulation': return 'Симуляция'
     case 'userStatusOnline': return (value.expires ?? 0) > Date.now() / 1000 ? 'В сети' : 'В сети недавно'
     case 'userStatusOffline': return value.was_online ? 'Последний раз в сети ' + lastSeen.format(value.was_online * 1000) : 'Не в сети'
     case 'userStatusRecently': return 'В сети недавно'
