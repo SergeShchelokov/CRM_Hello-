@@ -6,7 +6,7 @@ import type { TelegramContact } from './api'
 import { workspaceRequest } from './workspace'
 
 const props = defineProps<{
-  operator: string; ready: boolean
+  operator: string; ready: boolean; identityRevision?: number
   visible?: boolean; disabled?: boolean; openContact: (contact: TelegramContact) => Promise<void>
 }>()
 
@@ -27,9 +27,11 @@ function clear() {
 }
 onDeactivated(clear)
 watch(() => props.operator, clear)
-watch([() => query.value.trim(), () => props.operator, expanded], ([term, account, show], _, onCleanup) => {
-  rows.value = []
-  active.value = -1
+watch([() => query.value.trim(), () => props.operator, expanded, () => props.identityRevision], ([term, account, show], previous, onCleanup) => {
+  if (term !== previous[0] || account !== previous[1] || show !== previous[2]) {
+    rows.value = []
+    active.value = -1
+  }
   error.value = ''
   loading.value = show
   if (!show) return

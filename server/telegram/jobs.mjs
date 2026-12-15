@@ -22,6 +22,9 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
   db.exec(`
     PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS operators(name TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, hold TEXT NOT NULL DEFAULT '');
+    CREATE TABLE IF NOT EXISTS saved_batches(number INTEGER PRIMARY KEY CHECK(number<0), name TEXT NOT NULL UNIQUE,
+      source_batch INTEGER NOT NULL, source_round INTEGER NOT NULL, contacts TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS telegram_stage_bindings(account TEXT PRIMARY KEY, bindings TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS telegram_account_notices(account TEXT NOT NULL, frozen INTEGER NOT NULL,
       kind TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(account,frozen));
     CREATE TABLE IF NOT EXISTS direct_contacts(account TEXT NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(account,user_id));
@@ -84,6 +87,9 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
         COMMIT;`)
     } catch (error) { db.exec('ROLLBACK'); throw error }
   }
+  if (!all('PRAGMA table_info(targets)').some(column => column.name === 'confirmed_at')) {
+    db.exec('ALTER TABLE targets ADD COLUMN confirmed_at INTEGER')
+  }
   if (!all('PRAGMA table_info(campaigns)').some(column => column.name === 'cooldown_until')) {
     db.exec('ALTER TABLE campaigns ADD COLUMN cooldown_until INTEGER NOT NULL DEFAULT 0')
   }
@@ -99,6 +105,11 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
   const catalog = new Map()
   function rememberBatches(batches) {
     for (const batch of batches) catalog.set(batch.number, batch)
+  }
+  function savedBatches() {
+    return all('SELECT number,name,source_batch AS sourceBatch,source_round AS sourceRound,contacts FROM saved_batches ORDER BY number').map(row => ({
+      ...row, contacts: JSON.parse(row.contacts),
+    }))
   }
   function sentBatchNumbers(round = null) {
     const numbers = all('SELECT DISTINCT batch FROM campaigns')
@@ -170,7 +181,12 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
       job.uncertain = rows.filter(row => row.state === 'uncertain')
     }
     const sent = sentBatchNumbers()
-    return { accounts: accounts().map(row => ({ ...row, autoDistribute: autoAccounts.has(row.name) })), jobs,
+    // Older rows only have the start time of their campaign.
+    const { dailySent } = get(`SELECT COUNT(DISTINCT COALESCE(t.chat_id, lower(t.peer))) AS dailySent
+      FROM targets t JOIN campaigns c ON c.id=t.campaign_id
+      WHERE t.state='sent' AND date(COALESCE(t.confirmed_at,c.created)/1000,'unixepoch','+5 hours')
+        =date(?/1000,'unixepoch','+5 hours')`, now())
+    return { dailySent, accounts: accounts().map(row => ({ ...row, autoDistribute: autoAccounts.has(row.name) })), jobs,
       sentBatches: [...sent], assignments: assignments(), distribution: distributionState }
   }
   function profiles(account) {
@@ -373,7 +389,7 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
       const current = get('SELECT batch FROM batch_assignments WHERE account=?', account)?.batch ?? null
       if (current !== previous) throw inputError('Назначение уже изменилось. Откройте выбор пачки снова.')
       if (!get('SELECT 1 FROM operators WHERE name=?', account)) throw inputError('Аккаунт не найден.')
-      if (batch !== null && (!Number.isSafeInteger(batch) || batch < 35)) throw inputError('Выберите пачку начиная с №35.')
+      if (batch !== null && (!Number.isSafeInteger(batch) || (batch < 35 && !get('SELECT 1 FROM saved_batches WHERE number=?', batch)))) throw inputError('Выберите пачку начиная с №35.')
       if (batch !== null && get("SELECT 1 FROM campaigns WHERE account=? AND state IN ('running','paused')", account)) {
         throw inputError('У аккаунта уже есть пачка в очереди.')
       }
@@ -444,31 +460,35 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
     if (previous && workers.get(previous.account)?.campaignId === previous.id) {
       throw inputError('Предыдущая отправка ещё завершается. Повторите запуск через несколько секунд.')
     }
-    if (previous) {
+    const sourceBatch = batch.sourceBatch ?? batch.number
+    if (previous || batch.sourceBatch) {
       // Keep a chat opened by the previous operator when its unsent recipient moves to another run.
       run(`INSERT INTO direct_contacts(account,user_id,profile)
         SELECT c.account,t.chat_id,t.profile FROM targets t JOIN campaigns c ON c.id=t.campaign_id
-        WHERE c.batch=? AND c.account<>? AND (t.state='pending' OR (t.state='skipped' AND t.reason='Адресат недоступен'))
+        LEFT JOIN saved_batches s ON s.number=c.batch
+        WHERE coalesce(s.source_batch,c.batch)=? AND c.state='stopped' AND c.account<>? AND (t.state='pending' OR (t.state='skipped' AND t.reason='Адресат недоступен'))
         AND t.chat_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM removed_dialogs r WHERE r.account=c.account AND r.chat_id=t.chat_id)
-        ON CONFLICT(account,user_id) DO UPDATE SET profile=coalesce(direct_contacts.profile,excluded.profile)`, batch.number, account)
+        ON CONFLICT(account,user_id) DO UPDATE SET profile=coalesce(direct_contacts.profile,excluded.profile)`, sourceBatch, account)
     }
     const campaignId = run("INSERT INTO campaigns(batch,account,text,photo,state,created,interval_seconds,attachments) VALUES (?,?,?,?, 'running', ?,?,?)",
       batch.number, account, text, photo, created, seconds, attachments ? JSON.stringify(attachments) : null).lastInsertRowid
-    const round = repeat ? campaignId : previous?.delivery_round ?? 0
+    const round = repeat ? campaignId : previous?.delivery_round ?? batch.sourceRound ?? 0
     if (round) run('UPDATE campaigns SET delivery_round=? WHERE id=?', round, campaignId)
     let count = 0
     for (const profile of batch.contacts) {
       const peer = normalizeUsername(profile.telegram)
       if (!peer || senderNames.has(peer)) continue
+      if (batch.sourceBatch && round === batch.sourceRound && get(`SELECT 1 FROM targets WHERE state IN ('sent','sending','uncertain')
+        AND (peer=? OR chat_id IN (SELECT chat_id FROM targets WHERE peer=? AND chat_id IS NOT NULL))`, peer, peer)) continue
       count += Number(run(`INSERT INTO targets(campaign_id,peer,profile,state,delivery_round,chat_id)
         VALUES (?,?,?,'pending',?,(SELECT t.chat_id FROM targets t JOIN campaigns c ON c.id=t.campaign_id
           WHERE ?>0 AND c.batch=? AND t.peer=? AND t.chat_id IS NOT NULL ORDER BY c.id DESC LIMIT 1))
         ON CONFLICT(delivery_round,peer) DO UPDATE SET campaign_id=excluded.campaign_id, profile=excluded.profile, state='pending', reason=''
         WHERE (targets.state='pending' OR (targets.state='skipped' AND targets.reason='Адресат недоступен'))
           AND targets.campaign_id IN
-          (SELECT id FROM campaigns WHERE batch=? AND state='stopped')`,
-        campaignId,peer,JSON.stringify(profile),round,round,batch.number,peer,batch.number).changes)
+          (SELECT c.id FROM campaigns c LEFT JOIN saved_batches s ON s.number=c.batch WHERE coalesce(s.source_batch,c.batch)=? AND c.state='stopped')`,
+        campaignId,peer,JSON.stringify(profile),round,round,batch.number,peer,sourceBatch).changes)
     }
     if (!count) throw inputError('В пачке №' + batch.number + ' нет новых получателей с личным Telegram.')
   }
@@ -542,7 +562,7 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
   function confirmDelivery(job, peer, fromState) {
     db.exec('BEGIN IMMEDIATE')
     try {
-      const result = run("UPDATE targets SET state='sent',reason='' WHERE campaign_id=? AND peer=? AND state=?", job.id, peer, fromState)
+      const result = run("UPDATE targets SET state='sent',reason='',confirmed_at=? WHERE campaign_id=? AND peer=? AND state=?", now(), job.id, peer, fromState)
       if (result.changes && job.interval_seconds !== null) {
         run(`UPDATE campaigns SET cooldown_until=? WHERE id=? AND state IN ('running','paused')
           AND (SELECT count(*) FROM targets WHERE campaign_id=campaigns.id AND state='sent') % ? = 0
@@ -650,7 +670,14 @@ export function openJobs(filename, primary, sessionFor, now = Date.now) {
     }
     return pendingWorkers()
   }
-  return { accounts, addAccount, identityFor, findAccount, saveIdentity, recordAccountNotice, summary, rememberBatches, profiles, batchMembership, savedDialogs, rememberContact, assign, openBatchChats, startAssigned, enqueue, control, stopAll, tick, chatStatuses, setChatStatus,
+  function stageBindings(account) {
+    return JSON.parse(get('SELECT bindings FROM telegram_stage_bindings WHERE account=?', account)?.bindings ?? '[]')
+  }
+  function saveStageBindings(account, entries) {
+    run('INSERT INTO telegram_stage_bindings(account,bindings) VALUES(?,?) ON CONFLICT(account) DO UPDATE SET bindings=excluded.bindings',
+      account, JSON.stringify(entries))
+  }
+  return { accounts, addAccount, stageBindings, saveStageBindings, identityFor, findAccount, saveIdentity, recordAccountNotice, summary, savedBatches, rememberBatches, profiles, batchMembership, savedDialogs, rememberContact, assign, openBatchChats, startAssigned, enqueue, control, stopAll, tick, chatStatuses, setChatStatus,
     localBatchCopies, recordFirst, startDistribution, stopDistribution, setAutoDistribution, classifyLiveMessage, removedDialogIds, localRemovalCursors, forgetDialog, markOldContact,
     async distributeReplies(legacy) {
       const state = startDistribution(legacy)

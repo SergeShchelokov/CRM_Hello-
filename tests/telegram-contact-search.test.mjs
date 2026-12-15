@@ -52,6 +52,93 @@ async function connect(saved = () => [], dialogStore, options = {}, wrapInvoke, 
   return {client,me,calls,session}
 }
 
+test('each account tracks its own confirmed contacts from the last week, including a long outgoing series', async t => {
+  const now = Math.floor(Date.now() / 1000)
+  const first = now - 4 * 86400
+  const msg = (id, date, outgoing = true) => ({ id, chat_id: 201, date, is_outgoing: outgoing,
+    sender_id: { _: 'messageSenderUser', user_id: outgoing ? 101 : 201 }, content: { _: 'messageText', text: { text: 'test' } } })
+  const history = Array.from({ length: 36 }, (_, index) => msg(36 - index, first + 35 - index))
+  const open = async (name, items) => {
+    const result = await connect(() => [{ chatId: 201, direct: true }], {}, { account: name }, invoke => async req => {
+      if (req._ === 'getChatHistory') return { messages: items.filter(m => !req.from_message_id || m.id <= req.from_message_id).slice(0, req.limit) }
+      return invoke(req)
+    })
+    t.after(() => result.session.close())
+    return result
+  }
+  const { session, client, calls } = await open('izumrudov', history)
+  const contact = () => session.snapshot().dialogs[0].followUp
+  assert.equal(session.snapshot().dialogs[0].messages.length, 30)
+  assert.deepEqual(contact(), { first, last: first + 35 })
+  const emit = message => client.emit('update', { _: 'updateNewMessage', message })
+  client.emit('update', { _: 'updateChatReadOutbox', chat_id: 201, last_read_outbox_message_id: 36 })
+  emit({ ...msg(37, now, false), content: { _: 'messagePinMessage' } })
+  emit({ ...msg(38, now), sending_state: { _: 'messageSendingStateFailed' } })
+  emit({ ...msg(39, now), sending_state: { _: 'messageSendingStatePending' } })
+  assert.deepEqual(contact(), { first, last: first + 35 })
+  client.emit('update', { _: 'updateMessageSendSucceeded', old_message_id: 39, message: msg(40, now) })
+  assert.deepEqual(contact(), { first, last: now })
+  emit({ ...msg(41, now, false), content: { _: 'messageSticker', sticker: {} } })
+  assert.equal(contact(), 'closed')
+  emit(msg(42, now))
+  assert.deepEqual(contact(), { first: now, last: now, replyId: 41 })
+  emit(msg(40, now, false))
+  assert.deepEqual(contact(), { first: now, last: now, replyId: 41 })
+  emit(msg(43, now, false))
+  assert.equal(contact(), 'closed')
+  assert.ok(calls.every(r => !['sendMessage', 'viewMessages'].includes(r._)))
+  const other = await open('operator', history)
+  assert.deepEqual(other.session.snapshot().dialogs[0].followUp, { first, last: first + 35 })
+  assert.equal(contact(), 'closed')
+  const old = await open('izumrudov', [msg(1, now - 8 * 86400)])
+  assert.equal(old.session.snapshot().dialogs[0].followUp, undefined)
+  // Telegram history arrives newest first. The reply just outside the list starts a new cycle.
+  const restarted = await open('operator', [...history, msg(0, first - 50, false), msg(-1, first - 100)]
+    .map(m => ({ ...m, id: m.id + 10 })))
+  assert.deepEqual(restarted.session.snapshot().dialogs[0].followUp, { first, last: first + 35, replyId: 10 })
+  const example = await open('operator', [msg(4, first + 12), msg(3, first), msg(2, first - 2 * 86400, false), msg(1, first - 2 * 86400 - 300)])
+  assert.deepEqual(example.session.snapshot().dialogs[0].followUp, { first, last: first + 12, replyId: 2 })
+})
+
+test('Telegram contact changes update the existing dialog name, handle and contact flag', async t => {
+  const { session, client, calls } = await connect(() => [{ chatId: 203, direct: true }])
+  t.after(() => session.close())
+  const peer = () => session.snapshot().dialogs.find(chat => chat.id === '203')
+  assert.equal(peer().isContact, false)
+  const before = calls.length
+  const update = user => client.emit('update', { _: 'updateUser', user })
+  update({ ...person(203, 'Павел', 'new_handle'), last_name: 'Казань' })
+  assert.deepEqual([peer().title, peer().recipient, peer().username, peer().isContact],
+    ['Павел Казань', 'Павел Казань', 'new_handle', true])
+  client.emit('update', { _: 'updateChatTitle', chat_id: 203, title: 'Паша' })
+  client.emit('update', { _: 'updateChatTitle', chat_id: 201, title: 'Другой контакт' })
+  update(person(201, 'Чужое имя', 'anna'))
+  assert.equal(peer().recipient, 'Паша')
+  update(person(203, 'Павел', '', false))
+  assert.deepEqual([peer().recipient, peer().username, peer().isContact], ['Павел', '', false])
+  assert.equal(calls.length, before)
+})
+
+test('separate Telegram accounts keep independent names for the same peer and notify on renames', async t => {
+  const changes = []
+  const saved = () => [{ chatId: 203, direct: true }]
+  const a = await connect(saved, { identityChanged: () => changes.push('a') })
+  const b = await connect(saved, { identityChanged: () => changes.push('b') }, { account: 'second', accountId: 990 },
+    invoke => req => req._ === 'getMe' ? person(990, 'Второй', 'second') : invoke(req))
+  t.after(async () => { await Promise.all([a.session.close(), b.session.close()]) })
+  const title = account => account.session.snapshot().dialogs.find(chat => chat.id === '203').recipient
+  a.client.emit('update', { _: 'updateUser', user: person(203, 'Новое публичное имя', '', false) })
+  b.client.emit('update', { _: 'updateUser', user: person(203, 'Мой контакт', 'pavel') })
+  b.client.emit('update', { _: 'updateChatTitle', chat_id: 203, title: 'Паша из Казани' })
+  b.client.emit('update', { _: 'updateUser', user: { ...person(203, 'Мой контакт', 'new_handle'), profile_photo: null } })
+  assert.equal(title(a), 'Новое публичное имя')
+  assert.equal(title(b), 'Паша из Казани')
+  a.client.emit('update', { _: 'updateUser', user: person(101, 'Новое имя оператора', 'renamed') })
+  assert.equal(a.session.ownProfile().name, 'Новое имя оператора')
+  assert.equal(b.session.ownProfile().name, 'Второй')
+  assert.ok(changes.includes('a') && changes.includes('b'))
+})
+
 test('sender badges follow Telegram send failures and trusted service updates for that account only', async t => {
   let time = 50_000
   const db = openJobs(':memory:', 'operator', () => assert.fail('no live transport'), () => time)
@@ -262,7 +349,7 @@ test('an authorized restart restores a cold direct chat by its verified identity
     const state = session.snapshot()
     assert.equal(state.phase, 'ready')
     assert.equal(state.error, '')
-    assert.deepEqual(state.dialogs.map(item => [item.id, item.recipient]), [['203','@pavel']])
+    assert.deepEqual(state.dialogs.map(item => [item.id, item.recipient]), [['203','Павел']])
     assert.ok(requests.includes('searchPublicChat'))
     assert.ok(!requests.some(method => ['requestQrCodeAuthentication','logOut','sendMessage','viewMessages'].includes(method)))
   } finally { await session?.close(); await db.close() }
@@ -291,6 +378,90 @@ test('a reassigned handle or missing history does not replace the peer or invali
     assert.deepEqual(state.dialogs.map(row => row.id), ['202'])
     assert.deepEqual(history, [202])
   } finally { await session.close() }
+})
+
+test('inbox restores histories serially, keeps live updates and resumes from the limited chat', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const history = []
+  const message = (chat_id, id) => ({ id, chat_id, date: Math.floor(Date.now() / 1000),
+    is_outgoing: false, content: { _: 'messageText', text: { text: String(id) } } })
+  const saved = () => [201, 202, 203].map(chatId => ({ chatId, direct: true }))
+  let inFlight = 0
+  let peak = 0
+  let attempts = 0
+  const { session, client, calls } = await connect(saved, undefined, {}, invoke => async req => {
+    if (req._ !== 'getChatHistory' || req.from_message_id) return invoke(req)
+    history.push(req.chat_id)
+    peak = Math.max(peak, ++inFlight)
+    await Promise.resolve()
+    inFlight--
+    if (req.chat_id === 202) attempts++
+    if (req.chat_id === 202 && attempts === 1) {
+      throw Object.assign(new Error('Too Many Requests: retry after 12'), { code: 429 })
+    }
+    if (req.chat_id === 202 && attempts === 2) throw new Error('FLOOD_WAIT_3')
+    return { messages: [message(req.chat_id, 10)] }
+  })
+  t.after(() => session.close())
+  assert.equal(peak, 1)
+  assert.deepEqual(history, [201, 202])
+  assert.equal(session.snapshot().account, '@operator')
+  assert.match(session.snapshot().error, /автоматически/)
+  assert.deepEqual(session.activeDialog('201').snapshot().messages.map(m => m.id), [10])
+  client.emit('update', { _: 'updateNewMessage', message: message(202, 11) })
+  const tick = async ms => {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  await tick(11999)
+  assert.deepEqual(history, [201, 202])
+  await tick(1)
+  await tick(2999)
+  assert.deepEqual(history, [201, 202, 202])
+  await tick(1)
+  assert.deepEqual(history, [201, 202, 202, 202, 203])
+  assert.deepEqual(session.activeDialog('202').snapshot().messages.map(m => m.id), [10, 11])
+  assert.equal(session.snapshot().error, '')
+  assert.equal(session.isReady(), true)
+  assert.ok(!calls.some(req => ['viewMessages', 'sendMessage', 'logOut'].includes(req._)))
+})
+
+test('a limit while restoring saved chats keeps the verified account and resumes without duplicates', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const opened = []
+  const saved = () => [{ chatId: 201 }, { chatId: 202 }]
+  const { session } = await connect(saved, undefined, {}, invoke => async req => {
+    if (req._ === 'createPrivateChat') {
+      opened.push(req.user_id)
+      if (opened.length === 2) throw Object.assign(new Error('Too Many Requests'), { code: 429 })
+    }
+    return invoke(req)
+  })
+  t.after(() => session.close())
+  assert.deepEqual(session.snapshot().dialogs.map(d => d.id), ['201'])
+  t.mock.timers.tick(59999)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(opened, [201, 202])
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(opened, [201, 202, 202])
+  assert.deepEqual(session.snapshot().dialogs.map(d => d.id), ['201', '202'])
+  assert.equal(session.snapshot().error, '')
+})
+
+test('closing an inbox cancels its pending history retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let attempts = 0
+  const { session } = await connect(() => [{ chatId: 201 }], undefined, {}, invoke => async req => {
+    if (req._ !== 'getChatHistory') return invoke(req)
+    attempts++
+    throw Object.assign(new Error('Too Many Requests'), { code: 429 })
+  })
+  await session.close()
+  t.mock.timers.tick(120000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(attempts, 1)
+  assert.equal(session.loginState().phase, 'idle')
 })
 
 test('a missing configured contact leaves the other inbox chat available on reconnect', async () => {
@@ -485,6 +656,41 @@ test('personal selection hides locally by default and revokes only with explicit
     assert.equal(forgotten[0].length, 2)
     assert.deepEqual(forgotten[1], [202])
   } finally { await session.close() }
+})
+
+test('bulk CRM removal hides only selected chats for the current operator without calling Telegram', async () => {
+  const name = 'operator'
+  const work = openJobs(':memory:', name, () => {})
+  for (const id of [201, 202, 203]) work.rememberContact(name, id)
+  work.rememberContact('other', 201)
+  const open = () => connect(() => work.savedDialogs(name), {
+    removedIds: () => work.removedDialogIds(name),
+    localRemovalCursors: () => work.localRemovalCursors(name),
+    forget: (id, after) => work.forgetDialog(name, id, after),
+    remember: id => work.rememberContact(name, id),
+  })
+  let account = await open()
+  try {
+    const params = { scope: 'crm', selection: true, confirmed: 'yes' }
+    const before = account.calls.length
+    await assert.rejects(account.session.deleteChat({ ...params, chatId: '201', confirmed: false }))
+    for (const chatId of ['201', '202']) await account.session.deleteChat({ ...params, chatId })
+    assert.equal(account.calls.length, before)
+    assert.deepEqual(account.session.snapshot().dialogs.map(d => d.id), ['203'])
+    assert.deepEqual([...work.localRemovalCursors(name).keys()].sort(), [201, 202])
+    assert.deepEqual(work.savedDialogs('other').map(d => d.chatId), [201])
+    await account.session.close()
+    account = await open()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(account.session.snapshot().dialogs.map(d => d.id), ['203'])
+    account.client.emit('update', { _: 'updateNewMessage', message: {
+      id: 90, chat_id: 201, is_outgoing: false, sender_id: { _: 'messageSenderUser', user_id: 201 },
+      content: { _: 'messageText', text: { text: 'Ответ' } },
+    } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(account.session.snapshot().dialogs.map(d => d.id).sort(), ['201', '203'])
+    assert.deepEqual([...work.removedDialogIds(name)], [202])
+  } finally { await account.session.close(); await work.close() }
 })
 
 test('chat deletion checks current rights and confirmation; a deleted default stays removed on restart', async () => {

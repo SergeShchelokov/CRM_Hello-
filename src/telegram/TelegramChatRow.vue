@@ -5,15 +5,16 @@ import { ContextMenuContent, ContextMenuItem, ContextMenuPortal, ContextMenuRoot
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { replyLabels, telegramAvatarUrl, telegramInitials, type TelegramChat, type ChatStatus } from './api'
+import { chatPreviewTime } from './chat-timing'
 
-const props = defineProps<{ chat: TelegramChat; operator?: string; selected: boolean; marked: boolean; status: ChatStatus; manual: boolean; disabled?: boolean; localRemoval?: boolean }>()
+const props = defineProps<{ chat: TelegramChat; operator?: string; selected: boolean; marked: boolean; status: ChatStatus; manual: boolean; disabled?: boolean; localRemoval?: boolean; today: number; reminder?: 3 | 7 }>()
 const emit = defineEmits<{ open: []; toggle: [MouseEvent]; categorize: [ChatStatus | null]; archive: []; markUnread: []; remove: [] }>()
 const latest = computed(() => props.chat.messages.at(-1))
 const latestCopy = computed(() => {
   const copy = props.chat.batchCopies?.at(-1)
   return copy && (!latest.value || copy.batchStartedAt >= latest.value.date) ? copy : undefined
 })
-const time = new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' })
+const previewDate = computed(() => latestCopy.value?.batchStartedAt ?? latest.value?.date)
 const initials = computed(() => telegramInitials(props.chat.title || props.chat.recipient))
 const avatarUrl = computed(() => telegramAvatarUrl(props.operator, props.chat.id, props.chat.avatarId))
 const unreadId = useId()
@@ -56,22 +57,25 @@ onDeactivated(() => { deleteAfterClose = false; menuOpen.value = false })
         </button>
         <button type="button" :aria-pressed="selected" :disabled="disabled" :aria-label="chat.recipient"
           :data-chat-menu="chat.id" aria-haspopup="menu" :aria-expanded="menuOpen" aria-keyshortcuts="Shift+F10"
-          :aria-describedby="[chat.oldAccount && unreadId + '-old', (chat.unreadCount > 0 || chat.markedAsUnread) && unreadId].filter(Boolean).join(' ') || undefined"
+          :aria-describedby="[chat.oldAccount && unreadId + '-old', reminder && unreadId + '-reminder', (chat.unreadCount > 0 || chat.markedAsUnread) && unreadId].filter(Boolean).join(' ') || undefined"
           class="flex min-w-0 flex-1 items-center gap-3 self-stretch text-left focus-visible:outline-2" @click="!menuOpen && emit('open')">
           <span class="min-w-0 flex-1">
-            <span class="flex items-center justify-between gap-2">
-              <span class="flex min-w-0 items-center gap-1">
+            <span class="flex items-center gap-2">
+              <span class="flex min-w-0 flex-1 items-center gap-1">
                 <span class="truncate text-sm font-semibold">{{ chat.recipient }}</span>
-                <Badge v-if="chat.oldAccount" :id="unreadId + '-old'" as="span" class="h-[18px] rounded-full border-0 bg-[#f0cdcb] px-1.5 py-0 text-[10px] leading-3 font-medium text-[#7b3033] dark:bg-[#8c4144] dark:text-[#ffe3e1]">Старый аккаунт</Badge>
                 <Pin v-if="chat.pinOrder" class="size-3 shrink-0" role="img" aria-label="Закреплённый чат" />
               </span>
-              <time v-if="latest && !latestCopy && !chat.oldAccount" :datetime="new Date(latest.date * 1000).toISOString()" class="shrink-0 text-[11px] tabular-nums"
-                :class="selected ? 'text-action-primary-foreground' : 'text-muted-foreground'">{{ time.format(latest.date * 1000) }}</time>
+              <Badge v-if="reminder" :id="unreadId + '-reminder'" as="span" class="h-[18px] rounded-full border-0 px-2 py-0 text-[11px] leading-4 font-medium text-zinc-950"
+                :class="reminder === 3 ? 'bg-amber-300' : 'bg-[#5775ff]'">
+                {{ reminder === 3 ? 'Прошло 3 дня' : 'Прошло 7 дней' }}
+              </Badge>
+              <time v-if="previewDate" :datetime="new Date(previewDate * 1000).toISOString()" class="shrink-0 whitespace-nowrap text-[11px] tabular-nums"
+                :class="selected ? 'text-action-primary-foreground' : 'text-muted-foreground'">{{ chatPreviewTime(previewDate, today) }}</time>
             </span>
             <span class="mt-0.5 flex items-baseline justify-between gap-1 text-xs"
               :class="selected ? 'text-action-primary-foreground' : chat.oldAccount ? 'text-[#80595a] dark:text-[#efc7c7]' : 'text-muted-foreground'">
               <span class="truncate">{{ latestCopy?.label || latest?.text || latest?.label || 'Пока нет сообщений' }}</span>
-              <time v-if="chat.oldAccount && latest && !latestCopy" :datetime="new Date(latest.date * 1000).toISOString()" class="shrink-0 text-[11px] tabular-nums">{{ time.format(latest.date * 1000) }}</time>
+              <Badge v-if="chat.oldAccount" :id="unreadId + '-old'" as="span" class="h-[18px] rounded-full border-0 bg-[#f0cdcb] px-1.5 py-0 text-[10px] leading-3 font-medium text-[#7b3033] dark:bg-[#8c4144] dark:text-[#ffe3e1]">Старый аккаунт</Badge>
             </span>
           </span>
           <Badge v-if="chat.unreadCount > 0" :id="unreadId" as="span" class="h-6 min-w-6 gap-0 rounded-full border-0 px-2 py-0 text-xs leading-4 font-medium tabular-nums"

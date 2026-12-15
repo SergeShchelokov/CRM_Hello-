@@ -12,9 +12,17 @@ export type Distribution = {
   result: { processed: number; replies: number; untracked: number; failed: number; offline: string[]; migrated: string[]; stopped: boolean }
 }
 export type BatchAssignment = { account: string; batch: number }
-export type Workspace = { distribution?: Distribution | null; primary: string; accounts: Operator[]; jobs: Campaign[]; sentBatches: number[]; assignments?: BatchAssignment[]; unreadMessages: number }
-export type OpenedBatch = { number: number; chatIds: string[]; unavailable: number }
-export type BatchOption = { number: number; count: number }
+export type Workspace = { dailySent: number; namedBatches?: BatchOption[]; distribution?: Distribution | null; primary: string; accounts: Operator[]; jobs: Campaign[]; sentBatches: number[]; assignments?: BatchAssignment[]; unreadMessages: number }
+export type OpenedBatch = { name?: string; number: number; chatIds: string[]; unavailable: number }
+export type BatchOption = { number: number; name?: string; count: number }
+
+export function usedBatchNumbers(workspace: Workspace) {
+  const used = new Set(workspace.sentBatches)
+  for (const job of workspace.jobs) {
+    if (job.sent > 0) used.add(job.batch)
+  }
+  return used
+}
 
 export async function workspaceRequest<T>(route: string, body?: Record<string, unknown>, account?: string, signal?: AbortSignal): Promise<T> {
   const url = '/api/telegram-test/' + route + (account ? '?account=' + encodeURIComponent(account) : '')

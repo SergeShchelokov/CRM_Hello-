@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onDeactivated, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
-import { useEventListener, useLocalStorage, usePreferredReducedMotion, useResizeObserver, createReusableTemplate } from '@vueuse/core'
-import { ChevronDown, ContactRound, MessageCircle, Reply, Send, X } from '@lucide/vue'
+import { useEventListener, useIntervalFn, useLocalStorage, usePreferredReducedMotion, useResizeObserver, useTimestamp, createReusableTemplate } from '@vueuse/core'
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronDown, ContactRound, MessageCircle, Reply, Send, X } from '@lucide/vue'
 import { SelectTrigger } from 'reka-ui'
 import { Select, SelectContent, SelectItem } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
@@ -25,13 +25,14 @@ import ContactDetails from './ContactDetails.vue'
 import TelegramHistoryGroup from './TelegramHistoryGroup.vue'
 import LinkedText from './LinkedText.vue'
 import { groupAlbums } from './photo-albums.mjs'
+import { byPinOrder, groupHistoryDays, mergeFollowUp, reminderDays, sortChats, type FollowUp } from './chat-timing'
 import { linkFragment } from './link-editor-dom'
 import { usePinnedMessages } from './usePinnedMessages'
 import { attachmentPayload, PartialAttachmentError, telegramTestRequest, type AttachmentMode, type ChatRemovalScope, type ChatStatus, type MessageAction, type MessageOptions, type TelegramChat, type TelegramContact, type TelegramTestMessage, type TelegramTestState } from './api'
 
 const MessageActionDialog = defineAsyncComponent(() => import('./MessageActionDialog.vue'))
 const PinnedMessageBar = defineAsyncComponent(() => import('./PinnedMessageBar.vue'))
-const props = defineProps<{ inbox?: boolean; operator?: string; accounts?: Operator[]; visible?: boolean; openedBatch?: OpenedBatch }>()
+const props = defineProps<{ inbox?: boolean; operator?: string; identityRevision?: number; accounts?: Operator[]; visible?: boolean; openedBatch?: OpenedBatch }>()
 const emit = defineEmits<{ switchAccount: [string]; showAll: []; autoDistribution: [account: string, enabled: boolean] }>()
 const profileOpen = ref(false)
 const accountDetailsId = useId()
@@ -48,10 +49,13 @@ const groupBusy = ref(false)
 const chatList = ref<HTMLElement>()
 const { selected, toggle, down, move, end, selectAllKey } = useChatSelection(chatList)
 const legacyStatuses = useLocalStorage<Record<string, ChatStatus>>('hello-crm-telegram-status', {})
-const filterLabels = { all: 'Все', archive: 'В архиве', new: 'Новые', waiting: 'Ждём ответа', interested: 'Интересно', declined: 'Отказ', review: 'Уточнить' } as const
-const filterRows = [['all', 'new', 'waiting'], ['interested', 'declined', 'review', 'archive']] as const
-const category = ref<keyof typeof filterLabels>('all')
-const archived = computed(() => category.value === 'archive')
+const followUps = props.operator
+  ? useLocalStorage<Record<string, FollowUp>>('hello-crm-follow-ups/' + props.operator, {}, { writeDefaults: false })
+  : undefined
+const now = useTimestamp({ scheduler: update => useIntervalFn(update, 1000) })
+const today = computed(() => new Date(now.value).setHours(0, 0, 0, 0) / 1000)
+const category = ref<string | number>('Все')
+const folderNotice = ref('')
 const sorting = computed(() => !!props.accounts?.find(account => account.name === props.operator)?.autoDistribute)
 const changingDistribution = ref(false)
 const sortError = ref('')
@@ -61,37 +65,34 @@ const accountChats = computed(() => {
   const ids = batchIds.value
   return ids ? chats.filter(chat => ids.has(chat.id)) : chats
 })
-const folderChats = computed(() => accountChats.value.filter(chat =>
-  (props.openedBatch && category.value === 'all') || Boolean(chat.archived) === archived.value).sort((a, b) => {
-  const first = a.pinOrder || ''
-  const second = b.pinOrder || ''
-  // TDLib orders are 64-bit decimal strings, larger values appear first.
-  return second.length - first.length || second.localeCompare(first)
+const folderTabs = computed(() => props.operator === 'izumrudov' ? [] : (state.value?.stageFolders ?? []).map(folder => {
+  const ids = folder.ids ?? (folder.id === null ? [] : [folder.id])
+  const chats = (state.value?.dialogs ?? []).filter(chat => chat.folderIds?.some(id => ids.includes(id)))
+  return { ...folder, ids, chats, count: chats.length }
 }))
+const activeFolder = computed(() => folderTabs.value.find(folder => typeof category.value === 'number'
+  ? folder.ids.includes(category.value) : folder.slot === category.value))
+const filteredChats = computed(() => category.value === 'Все' ? accountChats.value : activeFolder.value?.chats ?? [])
+const oldestFirst = useLocalStorage('hello-crm-chats-oldest-first', false, { writeDefaults: false })
+const visibleChats = computed(() => sortChats(filteredChats.value, oldestFirst.value))
+const orderLabel = computed(() => oldestFirst.value ? 'Показать сначала новые чаты' : 'Показать сначала старые чаты')
+
+function toggleChatOrder() {
+  oldestFirst.value = !oldestFirst.value
+  void nextTick(() => chatList.value?.scrollTo(0, 0))
+}
+
 function manualStatus(chat: TelegramChat) {
   return chat.classification?.manual ?? legacyStatuses.value[(props.operator || '') + '/' + chat.id]
 }
 function statusOf(chat: TelegramChat): ChatStatus {
   return manualStatus(chat) ?? chat.classification?.automatic ?? 'new'
 }
-const counts = computed(() => {
-  const result = { all: 0, archive: 0, waiting: 0, interested: 0, declined: 0, review: 0, new: 0 }
-  for (const chat of accountChats.value) {
-    if (chat.archived) {
-      result.archive++
-      if (props.openedBatch) result.all++
-    }
-    else {
-      result.all++
-      result[statusOf(chat)]++
-    }
-  }
-  return result
-})
-const visibleChats = computed(() => category.value === 'all' || archived.value ? folderChats.value : folderChats.value.filter(chat => statusOf(chat) === category.value))
 function filterChats(value: typeof category.value) {
   if (busy.value || groupBusy.value) return
   category.value = value
+  folderNotice.value = ''
+  if (value !== 'Все' && props.openedBatch) emit('showAll')
   clearChatSelection()
 }
 function clearChatSelection() {
@@ -123,7 +124,8 @@ async function distribute() {
   } finally { changingDistribution.value = false }
 }
 
-const chosen = computed(() => visibleChats.value.filter(chat => selected.value.has(chat.id)))
+// Changing the view must not reorder the recipients of a group action.
+const chosen = computed(() => filteredChats.value.filter(chat => selected.value.has(chat.id)).sort(byPinOrder))
 type ReplyDraft = Pick<TelegramTestMessage, 'id' | 'text' | 'label' | 'outgoing'>
 const replyTo = shallowRef<ReplyDraft>()
 const drafts = new Map<string, { text: string; files: File[]; attachmentMode: AttachmentMode; reply?: ReplyDraft }>()
@@ -157,24 +159,26 @@ const { pins, messages, history: pinHistory, focused: focusedPin, error: pinErro
   usePinnedMessages(viewedChat, recentMessages, () => props.operator, () => state.value?.self?.id || state.value?.account,
     () => chatVisible.value && state.value?.phase === 'ready')
 const historyGroups = computed(() => groupAlbums(messages.value))
-const historyEntries = computed(() => {
+const historyDays = computed(() => {
   const groups = historyGroups.value.map(group => ({
     key: 'message-' + group[0]!.id, date: group[0]!.date, group,
   }))
   const copies = pinHistory.value ? [] : viewedChat.value?.batchCopies ?? []
-  return [...groups, ...copies.map(copy => ({
+  const entries = [...groups, ...copies.map(copy => ({
     key: 'copy-' + copy.campaignId, date: copy.batchStartedAt, copy,
   }))].sort((a, b) => a.date - b.date)
+  return groupHistoryDays(entries, today.value)
 })
 const busy = ref(false)
 const error = ref('')
 const deleteTargets = shallowRef<TelegramChat[]>()
-const deletingSelection = ref(false)
+type DeletionMode = 'single' | 'selection' | 'crm'
+const deletionMode = ref<DeletionMode>('single')
 const deleteError = ref('')
-function askToDelete(chats: TelegramChat[], selection = false) {
+function askToDelete(chats: TelegramChat[], mode: DeletionMode = 'single') {
   if (!chats.length || busy.value || groupBusy.value) return
   deleteError.value = ''
-  deletingSelection.value = selection
+  deletionMode.value = mode
   deleteTargets.value = [...chats]
 }
 function closeChatDeletion() {
@@ -195,7 +199,7 @@ async function deleteChat(scope: ChatRemovalScope) {
   deleteError.value = ''
   for (const [index, chat] of targets.entries()) {
     if (targets !== deleteTargets.value || account !== props.operator) return false
-    const deleted = await act(() => telegramTestRequest('delete-chat', { chatId: chat.id, scope, selection: deletingSelection.value, confirmed: 'yes' }, account))
+    const deleted = await act(() => telegramTestRequest('delete-chat', { chatId: chat.id, scope, selection: deletionMode.value !== 'single', confirmed: 'yes' }, account))
     if (!deleted) {
       if (targets === deleteTargets.value) {
         deleteTargets.value = targets.slice(index)
@@ -262,6 +266,11 @@ useEventListener(document,'visibilitychange', readVisible)
 watch(() => props.visible, visible => { if (!visible) clearChatSelection() })
 let poll: ReturnType<typeof setInterval> | undefined
 let refreshing = false
+let repeatForNames = false
+watch(() => props.identityRevision, () => {
+  if (refreshing) repeatForNames = true
+  else void refresh()
+})
 let version = 0
 
 function showError(cause: unknown) {
@@ -273,6 +282,16 @@ async function update(next: TelegramTestState) {
   const atEnd = !list || nearEnd(list)
   const before = recentMessages.value.at(-1)?.id
   state.value = next
+  if (followUps && next.phase === 'ready') {
+    for (const chat of next.dialogs) {
+      if (chat.followUp) followUps.value[chat.id] = mergeFollowUp(followUps.value[chat.id], chat.followUp)
+    }
+  }
+  if (typeof category.value === 'number' && next.phase === 'ready' && next.stageFolders && !activeFolder.value
+      && next.stageFolders.every(folder => folder.status !== 'loading')) {
+    category.value = 'Все'
+    clearChatSelection()
+  }
   if (props.inbox && activeId.value && !visibleChats.value.some(chat => chat.id === activeId.value)) switchChat('')
   for(const id of selected.value) if(!visibleChats.value.some(chat=>chat.id===id)) selected.value.delete(id)
   if (!pinHistory.value && (!before || atEnd) && before !== recentMessages.value.at(-1)?.id) {
@@ -299,6 +318,7 @@ async function refresh() {
     if (open.value && revision === version) showError(cause)
   } finally {
     refreshing = false
+    if (repeatForNames) { repeatForNames = false; void refresh() }
   }
 }
 
@@ -310,7 +330,7 @@ function stopPolling() {
 
 watch(() => props.openedBatch, batch => {
   if (batch) {
-    category.value = 'all'
+    category.value = 'Все'
     clearChatSelection()
     void refresh()
   }
@@ -359,7 +379,7 @@ async function openContact(contact: TelegramContact) {
     }
     end()
     selected.value.clear()
-    category.value = chat.archived ? 'archive' : 'all'
+    category.value = 'Все'
     switchChat(chatId)
     await update(next)
   } finally { busy.value = false }
@@ -554,23 +574,28 @@ async function send() {
           <div class="chat-history-frame relative flex min-w-0 flex-col" :class="inbox ? 'min-h-36 flex-1' : 'max-h-56'">
             <div :id="messageLogId" ref="messageList" role="log" tabindex="-1" :aria-label="'Сообщения · ' + recipient"
               @scroll.passive="trackScroll(); readVisible()" :class="inbox ? 'chat-panel flex-1 rounded-2xl bg-muted/40 dark:bg-card/40' : 'max-h-56 rounded-lg border bg-muted/30'"
-              class="min-h-0 overflow-y-auto p-3">
-              <div ref="messageContent" class="space-y-2">
-              <p v-if="!historyEntries.length" class="text-sm text-muted-foreground">Сообщений пока нет.</p>
-              <template v-for="entry in historyEntries" :key="(messageChatId || recipient) + ':' + entry.key">
-                <article v-if="'copy' in entry" class="telegram-bubble ml-auto space-y-1 rounded-lg bg-primary/15 px-3 py-2">
-                  <p class="text-xs font-medium text-muted-foreground">{{ entry.copy.label }}</p>
-                  <p class="whitespace-pre-wrap break-words text-sm"><LinkedText :text="entry.copy.text" :links="entry.copy.links" :emojis="entry.copy.emojis" /></p>
-                </article>
-                <TelegramHistoryGroup v-else :items="entry.group" :history="messages" :operator="operator" :chat-id="messageChatId || ''"
-                  :selected="selectedMessage?.id" :focused="focusedPin" :disabled="busy || groupBusy || !chatVisible"
-                  @action="chooseMessageAction" @jump="jumpToMessage" />
-              </template>
+              class="min-h-0 scroll-pt-11 overflow-y-auto p-3">
+              <div ref="messageContent" class="space-y-3">
+                <p v-if="!historyDays.length" class="text-sm text-muted-foreground">Сообщений пока нет.</p>
+                <div v-for="day in historyDays" :key="day.start" class="space-y-2">
+                  <div class="pointer-events-none sticky top-0 z-10 flex justify-center">
+                    <time :datetime="new Date(day.start).toISOString()" class="rounded-full border border-black/5 bg-zinc-200/90 px-3 py-1 text-xs font-medium text-zinc-700 shadow-sm backdrop-blur-md dark:border-white/5 dark:bg-zinc-800/90 dark:text-zinc-200">{{ day.label }}</time>
+                  </div>
+                  <template v-for="entry in day.entries" :key="(messageChatId || recipient) + ':' + entry.key">
+                    <article v-if="'copy' in entry" class="telegram-bubble ml-auto space-y-1 rounded-lg bg-primary/15 px-3 py-2">
+                      <p class="text-xs font-medium text-muted-foreground">{{ entry.copy.label }}</p>
+                      <p class="whitespace-pre-wrap break-words text-sm"><LinkedText :text="entry.copy.text" :links="entry.copy.links" :emojis="entry.copy.emojis" /></p>
+                    </article>
+                    <TelegramHistoryGroup v-else :items="entry.group" :history="messages" :operator="operator" :chat-id="messageChatId || ''"
+                      :selected="selectedMessage?.id" :focused="focusedPin" :disabled="busy || groupBusy || !chatVisible"
+                      @action="chooseMessageAction" @jump="jumpToMessage" />
+                  </template>
+                </div>
               </div>
             </div>
             <Transition enter-active-class="motion-safe:transition motion-safe:duration-150" leave-active-class="pointer-events-none motion-safe:transition motion-safe:duration-150"
               enter-from-class="opacity-0 motion-safe:translate-y-1" leave-to-class="opacity-0 motion-safe:translate-y-1">
-              <Button v-if="pinHistory || (historyEntries.length && awayFromEnd)" type="button" size="icon" variant="outline"
+              <Button v-if="pinHistory || (historyDays.length && awayFromEnd)" type="button" size="icon" variant="outline"
                 :aria-controls="messageLogId" aria-label="К последним сообщениям" title="К последним сообщениям"
                 class="absolute right-4 bottom-3 z-10 size-11 rounded-full border-border/60 bg-popover text-popover-foreground shadow-lg hover:bg-accent hover:text-accent-foreground dark:bg-popover dark:hover:bg-accent"
                 @click="backToLatest(true)"><ChevronDown class="size-5" aria-hidden="true" /></Button>
@@ -589,7 +614,7 @@ async function send() {
               <p class="truncate text-muted-foreground">{{ replyTo.text || replyTo.label || 'Сообщение' }}</p></div>
             <Button size="icon-sm" variant="ghost" aria-label="Отменить ответ" :disabled="busy" @click="replyTo = undefined; composer?.focus()"><X /></Button>
           </div>
-          <MessageComposer ref="composer" :key="activeId || recipient" compact v-model:text="text" v-model:images="files" v-model:attachment-mode="attachmentMode" label="Сообщение" :operator="operator" :disabled="busy || groupBusy" :send-on-enter="send">
+          <MessageComposer ref="composer" :key="messageChatId" compact v-model:text="text" v-model:images="files" v-model:attachment-mode="attachmentMode" label="Сообщение" :operator="operator" :disabled="busy || groupBusy" :send-on-enter="send">
             <template #send>
               <Button type="button" size="icon" class="size-12 rounded-lg bg-action-primary text-black" title="Отправить" aria-label="Отправить" :disabled="busy || groupBusy || !!draftFileIssue || (!visibleText.trim() && !files.length) || visibleText.length > (files.length ? 1024 : 4096)" @click="send">
                 <span class="send-icon" aria-hidden="true" />
@@ -611,7 +636,7 @@ async function send() {
           </span>
         </SelectTrigger>
         <SelectContent position="popper" align="start" class="w-(--reka-select-trigger-width) p-1" aria-label="Аккаунты Telegram">
-          <SelectItem v-for="item in accounts" :key="item.name" :value="item.name" :text-value="item.label || item.name"
+          <SelectItem v-for="item in accounts" :key="item.name" :value="item.name" :text-value="[item.profile?.name, item.label || item.name].filter(Boolean).join(' ')"
             class="min-h-12 pr-10 [&>span:last-child]:min-w-0 [&>span:last-child]:flex-1">
             <TelegramAccountIdentity :account="item.name" :label="operatorLabel(accounts, item.name)" show-handle
               :profile="item.name === operator ? state?.self : item.profile" :phase="(item.name === operator ? state?.phase : undefined) ?? item.phase ?? (item.ready ? 'ready' : 'idle')" />
@@ -627,22 +652,32 @@ async function send() {
         </SelectContent>
       </Select>
       <div v-if="operator" class="flex shrink-0 items-center gap-2">
-        <AccountContactSearch :operator="operator" :ready="state?.phase === 'ready' && !!state.self"
+        <AccountContactSearch :identity-revision="identityRevision" :operator="operator" :ready="state?.phase === 'ready' && !!state.self"
           :visible="visible" :disabled="busy || groupBusy" :open-contact="openContact" />
         <Button v-if="activeChat" variant="outline" size="icon" class="size-10 shrink-0 rounded-2xl lg:hidden" aria-label="Карточка автора" title="Карточка автора" @click="profileOpen = true"><ContactRound /></Button>
       </div>
-      <div v-if="state?.phase === 'ready'" role="group" aria-label="Категории диалогов" class="chat-panel flex shrink-0 flex-wrap items-start gap-1.5 rounded-[16px] bg-muted/55 px-[13px] py-4 dark:bg-card/[0.32]">
-        <div v-for="row in filterRows" :key="row[0]" class="flex max-w-full flex-wrap items-center gap-1.5">
-          <Button v-for="id in row" :key="id" type="button" size="sm" variant="outline"
-            :aria-pressed="category === id" :disabled="busy || groupBusy" @click="filterChats(id)"
-            class="h-8 rounded-full border bg-background px-3 text-xs leading-[18px] font-medium shadow-none dark:border-white/10 dark:aria-pressed:border-transparent aria-pressed:border-transparent aria-pressed:bg-action-primary aria-pressed:text-action-primary-foreground dark:bg-background dark:aria-pressed:bg-action-primary">
-            {{ filterLabels[id] }} {{ counts[id] }}
-          </Button>
-        </div>
+      <div v-if="state?.phase === 'ready'" role="group" aria-label="Папки диалогов" class="chat-panel flex shrink-0 flex-wrap items-start gap-1.5 rounded-[16px] bg-muted/55 px-[13px] py-4 dark:bg-card/[0.32]">
+        <Button v-for="tab in [{ id: null, slot: 'Все', label: 'Все', count: accountChats.length, status: 'ready' }, ...folderTabs]" :key="tab.id ?? tab.slot"
+          type="button" size="sm" variant="outline" :aria-pressed="activeFolder === tab || (tab.slot === 'Все' && category === 'Все')"
+          :disabled="busy || groupBusy" @click="filterChats(tab.id ?? tab.slot)"
+          class="h-8 rounded-full border bg-background px-3 text-xs leading-[18px] font-medium shadow-none dark:border-white/10 dark:aria-pressed:border-transparent aria-pressed:border-transparent aria-pressed:bg-action-primary aria-pressed:text-action-primary-foreground dark:bg-background dark:aria-pressed:bg-action-primary">
+          {{ tab.label }} {{ tab.status === 'ready' ? tab.count : tab.status === 'loading' ? '…' : '—' }}
+        </Button>
       </div>
-      <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-        <h2 class="flex items-center gap-3 text-base"><span class="text-muted-foreground">{{ openedBatch ? 'Пачка №' + openedBatch.number : archived ? 'Архив' : 'Чаты' }}</span><span v-if="state?.phase === 'ready'" class="tabular-nums">{{ folderChats.length }}</span></h2>
-        <Button v-if="openedBatch" size="sm" variant="ghost" :disabled="busy || groupBusy" @click="filterChats('all'); emit('showAll')">Все чаты</Button>
+      <div class="flex shrink-0 items-center gap-1">
+        <h2 class="mr-auto flex min-w-0 items-center gap-2 text-base">
+          <span class="truncate text-muted-foreground">{{ openedBatch ? (openedBatch.name ?? 'Пачка №' + openedBatch.number) : activeFolder?.label || 'Чаты' }}</span>
+          <span v-if="state?.phase === 'ready'" class="shrink-0 tabular-nums">{{ visibleChats.length }}</span>
+        </h2>
+        <Button v-if="openedBatch" size="sm" variant="ghost" :disabled="busy || groupBusy" @click="filterChats('Все'); emit('showAll')">Все чаты</Button>
+        <Button v-if="activeFolder?.status === 'ready' && visibleChats.length" size="sm" variant="ghost"
+          :disabled="busy || groupBusy" @click="selected = new Set(visibleChats.map(chat => chat.id))">Выбрать все</Button>
+        <Button v-if="state?.phase === 'ready'" type="button" size="icon-sm" variant="ghost"
+          class="shrink-0 rounded-full text-muted-foreground hover:text-foreground" :title="orderLabel" :aria-label="orderLabel"
+          @click="toggleChatOrder">
+          <ArrowUpNarrowWide v-if="oldestFirst" class="size-4" aria-hidden="true" />
+          <ArrowDownWideNarrow v-else class="size-4" aria-hidden="true" />
+        </Button>
         <button v-if="operator" hidden type="button" role="switch" :aria-checked="sorting" :aria-busy="changingDistribution"
           class="ml-auto inline-flex items-center gap-2 rounded-md text-sm focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 md:gap-3"
           :disabled="changingDistribution || (!sorting && state?.phase !== 'ready')" @click="distribute">
@@ -655,11 +690,17 @@ async function send() {
         </button>
       </div>
       <p v-if="openedBatch?.unavailable" role="status" class="text-xs text-muted-foreground">Недоступных контактов в пачке: {{ openedBatch.unavailable }}</p>
+      <p v-if="activeFolder && activeFolder.status !== 'ready'" role="status" class="text-xs text-muted-foreground">
+        {{ activeFolder.status === 'missing' ? 'Telegram пока не передал эту папку для выбранного аккаунта.' : activeFolder.status === 'error' ? 'Не удалось загрузить папку. CRM повторит попытку.' : 'Загружаем папку из Telegram…' }}
+      </p>
+      <p v-else-if="activeFolder && !visibleChats.length" role="status" class="text-xs text-muted-foreground">В папке пока нет личных диалогов.</p>
+      <p v-if="folderNotice" role="status" class="text-xs text-muted-foreground">{{ folderNotice }}</p>
       <p v-if="sortError" role="alert" class="text-xs text-destructive">{{ sortError }}</p>
       <div ref="chatList" role="group" aria-label="Список чатов" class="chat-panel flex max-h-[17dvh] min-h-0 select-none flex-col overflow-y-auto overscroll-contain rounded-2xl bg-muted/45 md:max-h-none md:flex-1 dark:bg-card/45"
         @pointerdown="down" @pointermove="move" @pointerup="end" @pointercancel="end" @lostpointercapture="end"
         @keydown="selectAllKey" @keydown.esc="selected.clear()">
         <TelegramChatRow v-for="chat in visibleChats" :key="chat.id" :chat="chat" :local-removal="state?.localChatRemoval"
+          :today="today" :reminder="followUps && reminderDays(followUps[chat.id], now / 1000)"
           :operator="operator" :selected="activeId === chat.id" :marked="selected.has(chat.id)" :disabled="busy || groupBusy"
           :status="statusOf(chat)" :manual="!!manualStatus(chat)" @categorize="categorize(chat, $event)"
           @mark-unread="act(() => request('mark-unread', { chatId: chat.id, marked: !chat.markedAsUnread }))"
@@ -667,14 +708,14 @@ async function send() {
           @open="selectChat(chat.id)" @toggle="toggle(chat.id, $event)" />
       </div>
     </ChatSidebar>
-    <DeleteTelegramChat v-if="deleteTargets?.length && operator" :key="operator + '/' + deleteTargets[0]!.id" :chats="deleteTargets"
+    <DeleteTelegramChat v-if="deleteTargets?.length && operator" :key="operator + '/' + deletionMode + '/' + deleteTargets[0]!.id" :chats="deleteTargets"
       :account="operator" :account-label="operatorLabel(accounts, operator)" :local-removal="state?.localChatRemoval" :remove="deleteChat"
-      :selection="deletingSelection" :action-error="deleteError" @close="closeChatDeletion" />
+      :selection="deletionMode !== 'single'" :crm-only="deletionMode === 'crm'" :action-error="deleteError" @close="closeChatDeletion" />
     <section class="relative flex min-h-0 min-w-0 flex-col gap-3 md:gap-4" aria-label="Переписка в Telegram">
       <slot name="navigation" />
       <ChatBody />
-      <ChatGroupActions v-if="visible || groupBusy" :chats="chosen" :operator="operator" :archived="archived"
-        @clear="selected.clear()" @remove="askToDelete(chosen, true)" @done="groupDone" @busy="groupBusy=$event" />
+      <ChatGroupActions v-if="visible || groupBusy" :chats="chosen" :operator="operator" :archived="chosen.length > 0 && chosen.every(chat => chat.archived)" :folder="activeFolder" @notice="folderNotice = $event"
+        @clear="selected.clear()" @hide="askToDelete(chosen, 'crm')" @remove="askToDelete(chosen, 'selection')" @done="groupDone" @busy="groupBusy=$event" />
     </section>
     <aside v-if="activeChat" aria-label="Карточка автора" class="chat-panel hidden min-h-0 overflow-y-auto rounded-2xl bg-muted/45 py-2 lg:block dark:bg-card/50">
       <ContactDetails :chat="activeChat" :operator="operator" :status="statusOf(activeChat)" :disabled="busy || groupBusy" @categorize="categorize(activeChat!, $event)" />

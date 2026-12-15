@@ -27,7 +27,7 @@ export function isOffer(text, first = false) {
   return (first || offer.test(lower)) && !(question.includes('?') && /бартер|бюджет|срок|стоимост|дата публикации/.test(question))
 }
 
-const replyContent = /^message(?:Text|Photo|Video|VideoNote|Audio|VoiceNote|Document|Sticker|AnimatedEmoji|Animation|Contact|Location|Venue|Poll|Dice|PaidMedia|Story)$/
+export const replyContent = /^message(?:Text|Photo|Video|VideoNote|Audio|VoiceNote|Document|Sticker|AnimatedEmoji|Animation|Contact|Location|Venue|Poll|Dice|PaidMedia|Story)$/
 
 export function classifyMessage(item, automatic, question, optedOut) {
   if (!replyContent.test(item.content?._)) return

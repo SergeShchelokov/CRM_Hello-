@@ -1,4 +1,4 @@
-import { classifyHistory } from './classification.mjs'
+import { classifyHistory, replyContent } from './classification.mjs'
 import { describeContent } from './media.mjs'
 import { createMessageActions } from './message-actions.mjs'
 import { createPinnedHistory } from './pinned-history.mjs'
@@ -194,9 +194,9 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
   }
 
   let usernames = person.usernames?.active_usernames ?? []
-  const username = usernames[0] || ''
-  const title = personName(person) || chat.title
-  const addressedAs = savedUserId ? username : recipient || username
+  let profileName = personName(person)
+  let title = chat.title || profileName
+  let isContact = Boolean(person.is_contact)
   const connectedAt = Math.floor(Date.now() / 1000)
   const messages = new Map()
   const pins = createPinnedHistory(client, chat.id, toMessage)
@@ -224,12 +224,40 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
   let loadingHistory = false
   let withHistory = false
   const removedDuringLoad = new Set()
+  const followUpSince = savedMessages ? undefined : connectedAt - 7 * 86400
+  let replyId = 0
+  const unanswered = new Map()
+
+  function trackContact(message) {
+    if (!followUpSince || !message || message.chat_id !== chat.id || message.id <= replyId
+      || !(message.date >= followUpSince) || message.sending_state || message.scheduling_state
+      || !replyContent.test(message.content?._)) return
+    if (message.is_outgoing) {
+      unanswered.set(message.id, message.date)
+      return
+    }
+    // History is newest first and live updates can interleave with it, even in the same second.
+    replyId = message.id
+    for (const id of unanswered.keys()) if (id <= replyId) unanswered.delete(id)
+  }
+
+  function followUp() {
+    if (loadingHistory) return
+    if (!unanswered.size) return replyId ? 'closed' : undefined
+    let first = Infinity, last = 0
+    for (const date of unanswered.values()) {
+      first = Math.min(first, date)
+      last = Math.max(last, date)
+    }
+    return replyId ? { first, last, replyId } : { first, last }
+  }
 
   function noteLatest(message) {
     if (message && !message.sending_state) latestConfirmedId = Math.max(latestConfirmedId, message.id)
   }
   function remember(message, state) {
     if (message.chat_id !== chat.id || (!withHistory && message.date < connectedAt)) return
+    if (state !== 'failed') trackContact(message)
     noteLatest(message)
     if (!message.sending_state && message.content?._ !== 'messageChatDeleteHistory') {
       earliestMessageId = Math.min(earliestMessageId, message.id)
@@ -324,17 +352,24 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
         }
         lastReadOutbox = Math.max(lastReadOutbox, currentChat.last_read_outbox_message_id ?? 0)
         let boundaryAlbum
-        while (messages.size < maxMessages || boundaryAlbum) {
+        let scanEarlier = !!followUpSince
+        while (messages.size < maxMessages || boundaryAlbum || scanEarlier) {
+          // A long outgoing series can start before the visible 30 messages. Retain only its timestamps.
+          const timingOnly = messages.size >= maxMessages && !boundaryAlbum
           const page = await client.invoke({ _: 'getChatHistory', chat_id: chat.id, from_message_id: cursor,
-            offset: 0, limit: boundaryAlbum ? 10 : maxMessages, only_local: false })
+            offset: 0, limit: timingOnly ? 100 : boundaryAlbum ? 10 : maxMessages, only_local: false })
           for (const item of page.messages) {
-            if (boundaryAlbum && String(item.media_album_id) !== boundaryAlbum) break
-            if (!messages.has(item.id) && !removedDuringLoad.has(item.id)) remember(item)
+            if (removedDuringLoad.has(item.id)) continue
+            if (timingOnly || (boundaryAlbum && String(item.media_album_id) !== boundaryAlbum)) {
+              if (!scanEarlier || item.date < followUpSince) break
+              trackContact(item)
+            } else if (!messages.has(item.id)) remember(item)
           }
-          const oldest = page.messages.at(-1)?.id
-          if (!oldest || oldest === cursor) break
-          cursor = oldest
-          boundaryAlbum = messages.size >= maxMessages && messages.size < maxMessages + 9 ? messages.get(oldest)?.albumId : undefined
+          const oldest = page.messages.at(-1)
+          if (!oldest?.id || (cursor && oldest.id >= cursor)) break
+          cursor = oldest.id
+          scanEarlier = scanEarlier && cursor > replyId && oldest.date >= followUpSince
+          boundaryAlbum = messages.size >= maxMessages && messages.size < maxMessages + 9 ? messages.get(cursor)?.albumId : undefined
         }
       } finally {
         loadingHistory = false
@@ -343,19 +378,33 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
     },
     snapshot: () => ({
       id: String(chat.id),
+      followUp: followUp(),
       account: typeof expected === 'number' ? operatorIdentity(account).label : '@' + expected,
       lastReadInbox, unreadCount, markedAsUnread, avatarId, archived,
       pinOrder: pinnedOrder(),
       pinsRevision: pins.revision,
-      title, username,
-      recipient: contactName || (savedMessages ? 'Избранное' : addressedAs ? '@' + addressedAs : title),
+      title, username: usernames[0] || '', isContact: !savedMessages && isContact,
+      recipient: savedMessages ? 'Избранное' : title || (usernames[0] ? '@' + usernames[0] : 'Telegram ' + chat.id),
       messages: [...messages.values()].map(withReceipt).sort((a, b) => a.date - b.date || a.id - b.id),
     }),
     update(update) {
-      if (update._ === 'updateChatLastMessage' && update.chat_id === chat.id) noteLatest(update.last_message)
+      if (update._ === 'updateChatLastMessage' && update.chat_id === chat.id) {
+        noteLatest(update.last_message)
+        trackContact(update.last_message)
+      }
       switch (update._) {
         case 'updateUser':
-          if (update.user.id === chat.type.user_id) usernames = update.user.usernames?.active_usernames ?? []
+          if (update.user.id === chat.type.user_id) {
+            const nextName = personName(update.user)
+            // A handle or photo update can carry an unchanged profile name after a chat rename.
+            if (nextName !== profileName) title = nextName
+            profileName = nextName
+            usernames = update.user.usernames?.active_usernames ?? []
+            isContact = Boolean(update.user.is_contact)
+          }
+          break
+        case 'updateChatTitle':
+          if (update.chat_id === chat.id) title = update.title
           break
         case 'updateChatPosition':
           if (update.chat_id === chat.id && ['chatListMain', 'chatListArchive'].includes(update.position.list._)) {

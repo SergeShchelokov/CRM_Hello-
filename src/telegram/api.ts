@@ -56,7 +56,18 @@ export type LocalBatchCopy = ReturnType<typeof import('./text-links.mjs').readDr
   label: string
 }
 
+export interface TelegramStageFolder {
+  slot: string
+  id: number | null
+  ids?: number[]
+  label: string
+  status: 'ready' | 'loading' | 'error' | 'missing'
+}
+
 export interface TelegramChat {
+  followUp?: import('./chat-timing').FollowUp
+  isContact?: boolean
+  folderIds?: number[]
   batchCopies?: LocalBatchCopy[]
   classification?: { firstId?: number | null; manual: ChatStatus | null; automatic: ChatStatus | null }
   archived: boolean
@@ -91,6 +102,8 @@ export function telegramInitials(name: string) {
 }
 
 export interface TelegramTestState {
+  stageFolders?: TelegramStageFolder[]
+  skippedFolderRecipient?: boolean
   self?: TelegramOperatorProfile
   localChatRemoval: boolean
   phase: 'setup' | 'idle' | 'connecting' | 'qr' | 'password' | 'ready' | 'wrong-account' | 'error'

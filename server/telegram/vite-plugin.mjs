@@ -78,6 +78,22 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
   function attach(server) {
     const sessions = new Map()
     const dir = join(process.env.LOCALAPPDATA || homedir(), 'SearchBlogers', 'Workspace')
+    const identityStreams = new Set()
+    const changedAccounts = new Set()
+    let identityTimer
+    function identityChanged(account) {
+      if (!identityStreams.size) return
+      changedAccounts.add(account)
+      if (identityTimer) return
+      identityTimer = setTimeout(() => {
+        identityTimer = undefined
+        const event = 'data: ' + JSON.stringify([...changedAccounts]) + '\n\n'
+        changedAccounts.clear()
+        for (const stream of identityStreams) {
+          if (!stream.write(event)) stream.destroy()
+        }
+      }, 50)
+    }
     let jobs, timer
     let loadedBatches = []
     let catalogRead
@@ -101,8 +117,15 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
           config.accountId = user.id
           config.label = user.label
         }, undefined, {
+          identityChanged: () => {
+            if (!stopping && sessions.get(config.account) === session) identityChanged(config.account)
+          },
           accountNotice: notice => {
             if (sessions.get(config.account) === session && !stopping) jobs?.recordAccountNotice(config.account, notice)
+          },
+          stageBindings: () => jobs?.stageBindings(config.account),
+          saveStageBindings: entries => {
+            if (!stopping && sessions.get(config.account) === session) jobs?.saveStageBindings(config.account, entries)
           },
           localBatchCopies: () => jobs?.localBatchCopies(config.account),
           removedIds: () => jobs?.removedDialogIds(config.account),
@@ -139,8 +162,10 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
     }
     async function readCatalog() {
       const batches = await loadBatches(env.CRM_WORKBOOK_PATH)
-      if (workspaceMode) workspace().rememberBatches(batches)
-      return batches
+      if (!workspaceMode) return batches
+      const catalog = [...workspace().savedBatches(), ...batches]
+      workspace().rememberBatches(catalog)
+      return catalog
     }
     async function overview() {
       const work = workspace()
@@ -166,7 +191,8 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
           profile: session?.ownProfile(), unreadMessages: session?.unreadBatchMessages() ?? 0 }
       })
       const unreadMessages = accounts.reduce((total, row) => total + row.unreadMessages, 0)
-      return { ...data, primary: settings.account, accounts, unreadMessages }
+      const namedBatches = loadedBatches.filter(b => b.name).map(b => ({ number:b.number, name:b.name, count:b.contacts.length }))
+      return { ...data, namedBatches, primary: settings.account, accounts, unreadMessages }
     }
     server.middlewares.use(async (request, response, next) => {
       const route = request.url?.split('?')[0] ?? ''
@@ -180,13 +206,25 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
 
       const requested = new URL(request.url, 'http://localhost').searchParams.get('account')
       try {
+        if (request.method === 'GET' && route === apiPrefix + '/identity-events') {
+          if (stopping) return json(response, 503, { error: 'CRM завершает работу.' })
+          response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' })
+          response.write(': connected\n\n')
+          identityStreams.add(response)
+          response.once('close', () => identityStreams.delete(response))
+          return
+        }
         if (request.method === 'GET' && route === apiPrefix + '/workspace') return json(response,200,await overview())
         if (request.method === 'GET' && route === apiPrefix + '/catalog') {
           const batches = await readCatalog()
-          return json(response,200,batches.filter(b => b.number >= 35).sort((a,b) => a.number-b.number)
-            .map(b => ({ number:b.number, count:b.contacts.length })))
+          return json(response,200,batches.filter(b => b.name || b.number >= 35).sort((a,b) => a.number-b.number)
+            .map(b => ({ number:b.number, name:b.name, count:b.contacts.length })))
         }
         if (workspaceMode && !workspace().accounts().some(item => item.name === (requested || settings.account))) throw inputError('Аккаунт не найден.')
+        if (request.method === 'GET' && route === apiPrefix + '/chat-folders') {
+          if (!requested) throw inputError('Выберите подключённый аккаунт.')
+          return json(response, 200, await sessionFor(requested).readChatFolderCatalog())
+        }
       } catch (error) { return json(response,400,{ error: publicTelegramError(error) }) }
       const name = requested || settings.account
       const session = sessionFor(name)
@@ -350,6 +388,9 @@ export function telegramTestPlugin(env, createSession = createTestSession) {
 
     return async function shutdown() {
       stopping = true
+      clearTimeout(identityTimer)
+      for (const stream of identityStreams) stream.end()
+      identityStreams.clear()
       clearInterval(timer)
       if (jobs) jobs.stopDistribution(jobs.summary().distribution?.id)
       try {

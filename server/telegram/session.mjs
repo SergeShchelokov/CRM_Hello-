@@ -6,6 +6,7 @@ import { createLocalClient } from './tdlib.mjs'
 import { createAccountEmoji } from './custom-emoji.mjs'
 import { noticeFromError, noticeFromUpdate } from './account-notice.mjs'
 import { avatarFile, checkDirectContact, downloadCurrentFile, isMissingChat, openTestDialog, operatorIdentity, operatorProfile, searchPeople } from './conversation.mjs'
+import { createStageFolders } from './stage-folders.mjs'
 import { readDraft } from '../../src/telegram/text-links.mjs'
 
 const maxPhotoBytes = 5 * 1024 * 1024
@@ -128,7 +129,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   let phase = settings.ready ? 'idle' : 'setup'
   let verifiedId
   const pendingNotices = new Map()
-  let verifiedLabel
+  let verifiedIdentity
   let localChatRemoval = false
   let self
   const opening = new Map()
@@ -140,9 +141,12 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   let generation = 0
   let driver
   let accountEmoji
+  let stageFolders
   let dialogs = []
   let starting
   let retryTimer
+  let inboxTimer
+  let inboxWarning = ''
   let retryDelay = 2000
   let authState = ''
   let qrLink = ''
@@ -158,6 +162,12 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     retryTimer = undefined
   }
 
+  function cancelInboxRetry() {
+    clearTimeout(inboxTimer)
+    inboxTimer = undefined
+    inboxWarning = ''
+  }
+
   function scheduleReconnect() {
     if (retryTimer || !settings.accountId || settings.pairing) return
     phase = 'connecting'
@@ -167,6 +177,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
   }
 
   function fail(error) {
+    cancelInboxRetry()
     verifiedId = undefined
     self = undefined
     opening.clear()
@@ -192,7 +203,13 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     if (state._ !== 'authorizationStateReady' && state._ !== 'authorizationStateWaitTdlibParameters') pendingNotices.clear()
     qrLink = ''
     qrImage = ''
-    if (state._ !== 'authorizationStateReady') { dialogs = []; verifiedId = undefined; self = undefined; opening.clear() }
+    if (state._ !== 'authorizationStateReady') {
+      cancelInboxRetry()
+      dialogs = []
+      verifiedId = undefined
+      self = undefined
+      opening.clear()
+    }
     switch (state._) {
       case 'authorizationStateWaitOtherDeviceConfirmation': {
         cancelRetry()
@@ -216,7 +233,6 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         break
       case 'authorizationStateReady': {
         phase = 'connecting'
-        const opened = []
         let partialInbox = false
         const me = await client.invoke({ _: 'getMe' })
         const user = operatorIdentity(me)
@@ -227,55 +243,94 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         }
         if (onIdentity?.(user) === false) return
         verifiedId = user.id
+        stageFolders?.bindAccount(dialogStore.stageBindings?.() ?? [], dialogStore.saveStageBindings)
         for (const notice of pendingNotices.values()) dialogStore.accountNotice?.(notice)
         pendingNotices.clear()
         // QR pairing has now resolved the account to its stable CRM operator key.
         localChatRemoval = settings.account === 'izumrudov'
         self = operatorProfile(me)
-        verifiedLabel = user.label
+        verifiedIdentity = user
         removedIds = dialogStore.removedIds?.() ?? new Set()
         localRemovals = dialogStore.localRemovalCursors?.() ?? new Map()
+        // Subscribe restored dialogs to Telegram updates while the remaining dialogs load.
+        dialogs = []
         const inbox = settings.emptyInbox || settings.inboxPeer
+        const current = () => driver?.client === client && authState === state._ && verifiedId === user.id
+        const history = []
         async function restore(username, contactName = '', chatId = 0, direct = false) {
-          if (chatId && opened.some(item => item.id === chatId)) return
+          if (chatId && dialogs.some(item => item.id === chatId)) return
           try {
             const dialog = await openTestDialog(client, user.id, username, contactName, chatId)
-            if (opened.some(item => item.id === dialog.id)) throw invalid('Для списка чатов нужны два разных контакта.')
-            opened.push(dialog)
+            if (!current() || removedIds.has(dialog.id)) return
+            if (dialogs.some(item => item.id === dialog.id)) {
+              if (chatId) return
+              throw invalid('Для списка чатов нужны два разных контакта.')
+            }
+            dialogs.push(dialog)
+            if (inbox) history.push(dialog)
           } catch (error) {
             const unavailable = isMissingChat(error) || error.code === 'TEST_CHAT_NOT_FOUND' || (direct && error.code === 'TEST_CHAT_INVALID')
             if (!inbox || !unavailable) throw error
             partialInbox = true
           }
         }
-        if (!settings.emptyInbox) await restore(settings.recipient, settings.contactName)
-        if (settings.inboxPeer) await restore(settings.inboxPeer)
-        if (driver?.client !== client || authState !== state._) return
-        for (const { chatId, profile, direct, username, oldAccount } of storedDialogs()) {
-          if (removedIds.has(chatId)) continue
-          if (oldAccount && !localChatRemoval) oldContacts.add(chatId)
-          if (profile) profiles.set(chatId, profile)
-          await restore(profile?.telegram || username || '', '', chatId, direct)
-        }
-        if (driver?.client !== client || authState !== state._) return
-        dialogs = opened.filter(dialog => !removedIds.has(dialog.id))
-        if (inbox) await Promise.all(dialogs.map(async item => {
-          try { await item.loadHistory() }
-          catch (error) {
-            if (!isMissingChat(error)) throw error
+        const saved = []
+        if (!settings.emptyInbox) saved.push({ username: settings.recipient, contactName: settings.contactName })
+        if (settings.inboxPeer) saved.push({ username: settings.inboxPeer })
+        for (const entry of storedDialogs()) saved.push(entry)
+        let nextChat = 0
+        let nextHistory = 0
+        async function loadSavedHistory(dialog) {
+          if (!dialogs.includes(dialog)) return
+          try {
+            await dialog.loadHistory()
+          } catch (error) {
+            if (noticeFromError(error)?.kind === 'warning' || error.code === 401 || error.code === 'UNEXPECTED_ACCOUNT') throw error
             partialInbox = true
+            return
           }
-        }))
-        if (driver?.client !== client || authState !== state._) return
+          if (current() && dialogs.includes(dialog) && dialog.hasReturningReply) markOld(dialog)
+        }
+        async function syncInbox() {
+          try {
+            for (; nextChat < saved.length; nextChat++) {
+              if (!current()) return
+              const { chatId, profile, direct, username, contactName, oldAccount } = saved[nextChat]
+              if (removedIds.has(chatId)) continue
+              if (oldAccount && !localChatRemoval) oldContacts.add(chatId)
+              if (profile) profiles.set(chatId, profile)
+              await restore(profile?.telegram || username || '', contactName, chatId, direct)
+            }
+            if (!current()) return
+            phase = 'ready'
+            // Advance only after the read finishes, so a rate limit resumes on the same chat.
+            for (; nextHistory < history.length; nextHistory++) {
+              if (!current()) return
+              await loadSavedHistory(history[nextHistory])
+            }
+            if (current()) inboxWarning = partialInbox ? 'Telegram вернул не все сохранённые диалоги или сообщения. Нужный контакт можно открыть через поиск.' : ''
+          } catch (error) {
+            if (!current()) return
+            const notice = noticeFromError(error)
+            if (!inbox || notice?.kind !== 'warning') throw error
+            phase = 'ready'
+            inboxWarning = 'Telegram временно ограничил загрузку истории. CRM продолжит автоматически.'
+            inboxTimer = setTimeout(async () => {
+              if (!current()) return
+              inboxTimer = undefined
+              try { await syncInbox() }
+              catch (retryError) { if (current()) fail(retryError) }
+            }, (notice.seconds || 60) * 1000)
+            inboxTimer.unref?.()
+          }
+        }
+        await syncInbox()
+        if (!current()) return
         cancelRetry()
         retryDelay = 2000
-        phase = 'ready'
-        errorText = partialInbox ? 'Telegram вернул не все сохранённые диалоги или сообщения. Нужный контакт можно открыть через поиск.' : ''
-        for (const dialog of dialogs) {
-          if (dialog.hasReturningReply) markOld(dialog)
-        }
         for (const [id, entry] of pendingIncoming) void discoverIncoming(client, id, entry)
         for (const id of returnedChats) restoreReturnedChat(client, id)
+        stageFolders?.sync()
         void checkLocallyHidden(client)
         break
       }
@@ -358,6 +413,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       if (verifiedId) dialogStore.accountNotice?.(notice)
       else pendingNotices.set(['frozen', 'unfrozen'].includes(notice.kind) ? 'freeze' : 'notice', notice)
     }
+    stageFolders?.update(update)
     accountEmoji?.update(update)
     if (update._ === 'updateAuthorizationState') {
       void authorize(client, update.authorization_state).catch(error => {
@@ -367,7 +423,11 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     }
     if (self && update._ === 'updateUser' && update.user.id === verifiedId) {
       self = operatorProfile(update.user)
-      verifiedLabel = operatorIdentity(update.user).label
+      const identity = operatorIdentity(update.user)
+      if (identity.label !== verifiedIdentity.label || identity.usernames.join() !== verifiedIdentity.usernames.join()) {
+        onIdentity?.(identity)
+        verifiedIdentity = identity
+      }
     }
     if (self && update._ === 'updateUserStatus' && update.user_id === verifiedId) self = { ...self, status: update.status }
     const chat = update._ === 'updateNewChat' ? update.chat : update._ === 'updateChatLastMessage' ? update : undefined
@@ -388,6 +448,9 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       }
     }
     for (const item of dialogs) item.update(update)
+    if (phase === 'ready' && (update._ === 'updateUser' || update._ === 'updateChatFolders' || (update._ === 'updateChatTitle' && update.chat_id > 0))) {
+      dialogStore.identityChanged?.()
+    }
     if (phase === 'ready' && (update._ === 'updateNewMessage' || update._ === 'updateMessageSendSucceeded')) {
       const live = update.message
       if (live?.chat_id > 0 && !removedIds.has(live.chat_id) && (live.is_outgoing || incomingFromPeer(live, live.chat_id))) {
@@ -416,10 +479,12 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     generation++
     pendingNotices.clear()
     cancelRetry()
+    cancelInboxRetry()
     phase = settings.ready ? 'idle' : 'setup'
     const current = driver
     driver = undefined
     accountEmoji = undefined
+    stageFolders = undefined
     verifiedId = undefined
     self = undefined
     opening.clear()
@@ -452,6 +517,18 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       driver = created
       const { client } = driver
       accountEmoji = createAccountEmoji(client, () => assertCurrent(client))
+      if (settings.inboxPeer || settings.emptyInbox || dialogStore.remember) {
+        stageFolders = createStageFolders(client, () => driver?.client === client && isReady(), async (id, stillMember) => {
+          if (id === verifiedId || removedIds.has(id) || dialogs.some(item => item.id === id)) return
+          let dialog
+          try { dialog = await openTestDialog(client, verifiedId, '', '', id) }
+          catch (error) {
+            if (isMissingChat(error) || error.code === 'TEST_CHAT_INVALID' || error.code === 'TEST_CHAT_NOT_FOUND') return
+            throw error
+          }
+          if (stillMember() && !removedIds.has(id)) await attachDialog(client, dialog)
+        })
+      }
       client.on('error', error => { if (driver?.client === client && authState !== 'authorizationStateClosed') fail(error) })
       client.on('close', () => {
         if (driver?.client === client) void authorize(client, { _: 'authorizationStateClosed' })
@@ -596,6 +673,13 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         if (driver && authState === 'authorizationStateReady') await driver.client.invoke({ _: 'logOut' })
       } finally { await close() }
     },
+    async readChatFolderCatalog() {
+      const client = readyClient()
+      const state = await client.invoke({ _: 'getCurrentState' })
+      assertCurrent(client)
+      const update = state.updates.find(event => event._ === 'updateChatFolders')
+      return { accountId: verifiedId, folders: update?.chat_folders.map(folder => ({ id: folder.id, title: folder.name.text.text })) ?? null }
+    },
     connectedDialogs: () => [...dialogs],
     unreadBatchMessages: () => phase === 'ready'
       ? dialogs.reduce((total, dialog) => total + (dialog.unreadCount && isBatchAuthor(dialog) ? dialog.unreadCount : 0), 0)
@@ -607,12 +691,13 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         phase, localChatRemoval, self: phase === 'ready' ? self : undefined,
         expectedAccount: settings.label || (settings.account ? '@' + settings.account : ''),
         recipient: settings.contactName || (settings.recipient ? '@' + settings.recipient : 'Избранное'),
-        account: phase === 'ready' ? (settings.label || '@' + settings.account) : '',
         qrImage,
-        error: errorText,
+        error: errorText || inboxWarning,
         messages: [],
         ...dialogs[0]?.snapshot(),
-        dialogs: dialogs.map(item => ({ ...item.snapshot(), profile: profiles.get(item.id), classification: statuses.get(String(item.id)),
+        account: phase === 'ready' ? verifiedIdentity.label : '',
+        stageFolders: phase === 'ready' ? stageFolders?.snapshot() : undefined,
+        dialogs: dialogs.map(item => ({ ...item.snapshot(), folderIds: stageFolders?.idsFor(item.id), profile: profiles.get(item.id), classification: statuses.get(String(item.id)),
           batchCopies: copies?.get(item.id),
           oldAccount: oldContacts.has(item.id) && !isBatchAuthor(item) })),
       }
@@ -698,7 +783,9 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
       return { crm: true, self: false, all }
     },
     async deleteChat({ chatId, scope, confirmed, selection }) {
-      const permitted = localChatRemoval ? scope === 'crm' || (selection === true && scope === 'all') : scope === 'self' || scope === 'all'
+      const permitted = (scope === 'crm' && (localChatRemoval || selection === true))
+        || (scope === 'self' && !localChatRemoval)
+        || (scope === 'all' && (!localChatRemoval || selection === true))
       if (confirmed !== 'yes' || !permitted) {
         throw invalid('Выберите и подтвердите способ удаления.', 'TEST_CONFIRMATION_REQUIRED')
       }
@@ -774,7 +861,7 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
     },
     async emojiCatalog() {
       const result = await emojiRequest('catalog')
-      return { ...result, accountLabel: verifiedLabel }
+      return { ...result, accountLabel: verifiedIdentity?.label }
     },
     emojiSet: id => emojiRequest('set', id),
     removeEmojiSet: body => emojiRequest('remove', body),
@@ -805,8 +892,17 @@ export function createTestSession(settings, storedDialogs = () => [], storedStat
         throw invalid('Подтвердите отправку тестового сообщения.', 'TEST_CONFIRMATION_REQUIRED')
       }
       if (phase !== 'ready' || !dialogs.length) throw invalid('Сначала подключите тестовый диалог.')
-      const target = settings.inboxPeer || settings.emptyInbox ? dialogs.find(item => String(item.id) === draft.chatId) : dialogs[0]
+      const folderSelection = draft.folderIds === undefined ? draft.folderId : draft.folderIds
+      const target = folderSelection !== undefined || settings.inboxPeer || settings.emptyInbox ? dialogs.find(item => String(item.id) === draft.chatId) : dialogs[0]
       if (!target) throw invalid('Выберите подключённый чат перед отправкой.', 'TEST_CHAT_INVALID')
+      if (folderSelection !== undefined) {
+        const client = readyClient()
+        const chat = await client.invoke({ _: 'getChat', chat_id: target.id })
+        assertCurrent(client)
+        if (!stageFolders?.validate(chat, folderSelection, draft.folderSlot ?? draft.folderLabel)) {
+          return { ...this.snapshot(), skippedFolderRecipient: true }
+        }
+      }
       const text = typeof draft.text === 'string' ? draft.text.trim() : ''
       if (draft.files !== undefined) {
         const mode = draft.attachmentMode === undefined ? 'grouped' : draft.attachmentMode

@@ -51,6 +51,14 @@ provide(emojiAccountKey, operator)
 const workspaceError = ref('')
 let workspaceTimer: number | undefined
 let workspacePoll = false
+let identityEvents: EventSource | undefined
+let repeatWorkspace = false
+const identityRevision = ref(0)
+function refreshNames(accounts?: string[]) {
+  if (!accounts || accounts.includes(operator.value)) identityRevision.value++
+  if (workspacePoll) repeatWorkspace = true
+  else void refreshWorkspace()
+}
 let workspaceRevision = 0
 function setAssignments(assignments: BatchAssignment[]) {
   workspaceRevision++
@@ -74,7 +82,10 @@ async function refreshWorkspace() {
     if (!operator.value) operator.value = data.primary
     workspaceError.value = ''
   } catch { workspaceError.value = 'Не удалось загрузить состояние аккаунтов и очередей.' }
-  finally { workspacePoll = false }
+  finally {
+    workspacePoll = false
+    if (repeatWorkspace) { repeatWorkspace = false; void refreshWorkspace() }
+  }
 }
 const openedBatch = shallowRef<OpenedBatch>()
 function openOperator(name: string, batch?: OpenedBatch) {
@@ -219,6 +230,9 @@ onMounted(async () => {
   if (inboxOnly) {
     void refreshWorkspace()
     workspaceTimer = window.setInterval(refreshWorkspace, 2000)
+    identityEvents = new EventSource('/api/telegram-test/identity-events')
+    identityEvents.onopen = () => refreshNames()
+    identityEvents.onmessage = event => refreshNames(JSON.parse(event.data))
     sourceLoading.value = false
     try {
       await saveLeads([])
@@ -245,7 +259,7 @@ onMounted(async () => {
     storageError.value = 'Не удалось открыть локальное хранилище прогресса.'
   }
 })
-onUnmounted(() => { window.clearInterval(refreshTimer); window.clearInterval(workspaceTimer) })
+onUnmounted(() => { identityEvents?.close(); window.clearInterval(refreshTimer); window.clearInterval(workspaceTimer) })
 
 watch([selectedId, () => selected.value?.messages.length, mobilePage, activeTab], async () => {
   replyOpen.value = false
@@ -617,7 +631,7 @@ function checkedDate(value: string) {
 
     <TabsContent v-if="inboxOnly" v-show="activeTab === 'chats'" force-mount as="main" value="chats" class="min-h-0 flex-1">
       <KeepAlive>
-        <TelegramTestDialog v-if="workspace && operator" :key="operator" inbox :operator="operator" :accounts="workspace.accounts"
+        <TelegramTestDialog v-if="workspace && operator" :key="operator" inbox :operator="operator" :identity-revision="identityRevision" :accounts="workspace.accounts"
           :visible="activeTab === 'chats'" :opened-batch="openedBatch" @show-all="openedBatch = undefined" @auto-distribution="setAutoDistribution" @switch-account="openOperator">
           <template #navigation><div data-chat-navigation class="hidden min-w-0 shrink-0 empty:hidden lg:block" /></template>
         </TelegramTestDialog>

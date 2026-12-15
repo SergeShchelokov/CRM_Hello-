@@ -6,17 +6,17 @@ import { workspaceRequest } from './workspace'
 import type { ChatRemovalScope, TelegramChat } from './api'
 
 const props = defineProps<{
-  chats: TelegramChat[]; account: string; accountLabel: string; selection: boolean
+  chats: TelegramChat[]; account: string; accountLabel: string; selection: boolean; crmOnly: boolean
   remove: (scope: ChatRemovalScope) => Promise<boolean>; actionError: string; localRemoval?: boolean
 }>()
 const emit = defineEmits<{ close: [] }>()
 const allowed = ref<{ self: boolean; all: boolean }>()
-const scope = ref<ChatRemovalScope | undefined>(props.localRemoval ? 'crm' : undefined)
+const scope = ref<ChatRemovalScope | undefined>(props.crmOnly || props.localRemoval ? 'crm' : undefined)
 const saving = ref(false)
 const error = ref('')
-const localOnly = computed(() => props.localRemoval && !props.selection)
+const localOnly = computed(() => props.crmOnly || (props.localRemoval && !props.selection))
 const subject = computed(() => props.selection ? 'выбранные чаты (' + props.chats.length + ')' : 'чат с ' + props.chats[0]?.recipient)
-const canDelete = computed(() => !saving.value && (scope.value === 'crm' ? props.localRemoval : scope.value && allowed.value?.[scope.value]))
+const canDelete = computed(() => !saving.value && (scope.value === 'crm' ? props.crmOnly || props.localRemoval : scope.value && allowed.value?.[scope.value]))
 const checks = new AbortController()
 onBeforeUnmount(() => checks.abort())
 onMounted(async () => {
@@ -48,11 +48,11 @@ async function confirm() {
     <DialogContent :show-close-button="false" @close-auto-focus.prevent>
       <DialogHeader>
         <DialogTitle>{{ localOnly ? 'Убрать ' + subject + ' из CRM?' : 'Удалить ' + subject + '?' }}</DialogTitle>
-        <DialogDescription v-if="scope === 'crm'">Переписка сохранится в Telegram. Чат вернётся в список {{ accountLabel }} при новом входящем сообщении. Его также можно открыть через поиск.</DialogDescription>
+        <DialogDescription v-if="scope === 'crm'">В Telegram вся переписка сохранится. Если собеседник напишет снова, чат вернётся в список {{ accountLabel }}. Его также можно открыть через поиск.</DialogDescription>
         <DialogDescription v-else-if="scope === 'all'">Вся переписка исчезнет из Telegram у {{ accountLabel }} и у собеседников. Отменить это действие нельзя.</DialogDescription>
         <DialogDescription v-else>Будет удалена вся переписка в Telegram у {{ accountLabel }}. Отменить это действие нельзя.</DialogDescription>
       </DialogHeader>
-      <ul v-if="selection" aria-label="Чаты для удаления" class="max-h-24 overflow-y-auto text-sm text-muted-foreground">
+      <ul v-if="selection" aria-label="Выбранные чаты" class="max-h-24 overflow-y-auto text-sm text-muted-foreground">
         <li v-for="chat in chats" :key="chat.id">{{ chat.recipient }}</li>
       </ul>
       <fieldset v-if="!localOnly && (localRemoval || allowed?.self || allowed?.all)" class="space-y-2" :disabled="saving">

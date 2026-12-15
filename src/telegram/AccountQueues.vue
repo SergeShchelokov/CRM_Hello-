@@ -18,17 +18,20 @@ import TelegramAccountIdentity from './TelegramAccountIdentity.vue'
 import { emojiAccountKey } from './account-emoji'
 import { attachmentPayload, type AttachmentMode } from './api'
 import { readDraft } from './text-links.mjs'
-import { workspaceRequest, type BatchAssignment, type Campaign, type OpenedBatch, type Operator, type Workspace } from './workspace'
+import { usedBatchNumbers, workspaceRequest, type BatchAssignment, type Campaign, type OpenedBatch, type Operator, type Workspace } from './workspace'
 
 const props = defineProps<{ workspace: Workspace }>()
 const emit = defineEmits<{ changed: []; assignmentsChanged: [rows: BatchAssignment[]]; openAccount:[name:string, batch?:OpenedBatch] }>()
+const dailyGoal = 360
 const focusName = ref('')
 const account = computed(() => focusName.value || props.workspace.accounts[0]?.name || '')
 provide(emojiAccountKey, account)
-const picker = ref<{ account:Operator; previous:number | null }>()
+const picker = ref<{ name:string; previous:number | null }>()
+const pickerAccount = computed(() => props.workspace.accounts.find(item => item.name === picker.value?.name))
+const namedBatches = computed(() => new Map(props.workspace.namedBatches?.map(batch => [batch.number, batch])))
 const assignments = computed(() => props.workspace.assignments ?? [])
 const assignedTo = computed(() => new Map(assignments.value.map(row => [row.batch, row.account])))
-const sentBatches = computed(() => new Set(props.workspace.sentBatches ?? []))
+const usedBatches = computed(() => usedBatchNumbers(props.workspace))
 function isActive(job: Campaign) { return job.state === 'running' || job.state === 'paused' }
 const active = computed(() => props.workspace.jobs.filter(isActive))
 const now = useTimestamp({ scheduler: update => useIntervalFn(update, 1000) })
@@ -71,13 +74,13 @@ function openChats(item: Operator, assigned?: number) {
     openingAccount.value = item.name
     try {
       const result = await workspaceRequest<Pick<OpenedBatch, 'chatIds' | 'unavailable'>>('open-batch-chats', { batch: assigned }, item.name)
-      emit('openAccount', item.name, { number: assigned, ...result })
+      emit('openAccount', item.name, { number: assigned, name: namedBatches.value.get(assigned)?.name, ...result })
     } finally { openingAccount.value = '' }
   })
 }
 function openPicker(item: Operator, previous?: number) {
   focusName.value = item.name
-  picker.value = {account:item, previous:previous ?? null}
+  picker.value = {name:item.name, previous:previous ?? null}
 }
 function setFiles(next: File[], validate = attachmentError) {
   error.value = validate(next, true)
@@ -151,6 +154,13 @@ function unassign(name:string, previous:number) {
 <template>
   <div class="batch-layout mx-auto grid min-h-0 w-full max-w-[1624px] flex-1 gap-4 px-3 py-3 md:gap-x-5 md:py-6">
     <ChatSidebar aria-label="Аккаунты" :resizable="false">
+      <header class="flex h-10 shrink-0 items-center lg:h-16">
+        <p class="flex items-baseline gap-2 whitespace-nowrap leading-none tabular-nums" title="Уникальные получатели за сегодня по Екатеринбургу">
+          <span class="sr-only">Сегодня отправлено получателям: </span>
+          <span class="text-3xl leading-none text-action-primary lg:text-[40px]">{{ workspace.dailySent ?? '—' }}</span>
+          <span class="text-base leading-none text-muted-foreground"><span aria-hidden="true">/ </span><span class="sr-only">из </span>{{ dailyGoal }}</span>
+        </p>
+      </header>
       <div class="account-heading flex shrink-0 flex-wrap items-start justify-between gap-2">
         <h2 class="text-xl font-medium leading-6">Аккаунты</h2>
         <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
@@ -193,7 +203,7 @@ function unassign(name:string, previous:number) {
           </div>
           <p v-if="item.hold" class="text-xs text-destructive">{{ item.hold }}</p>
           <p v-if="openingAccount===item.name" role="status" class="text-xs text-muted-foreground">Открываем чаты пачки…</p>
-          <BatchCardFooter v-if="!jobs.length" :assigned="assigned" :ready="item.ready" :busy="busy" :now="now" @choose="openPicker(item, assigned)" />
+          <BatchCardFooter v-if="!jobs.length" :assigned="assigned" :option="assigned ? namedBatches.get(assigned) : undefined" :ready="item.ready" :busy="busy" :now="now" @choose="openPicker(item, assigned)" />
           <template v-for="job in jobs" :key="job.id">
             <div v-for="row in job.uncertain" :key="row.peer" class="space-y-1.5 text-xs">
               <p>@{{ row.peer }} · {{ row.reason }}</p>
@@ -203,7 +213,7 @@ function unassign(name:string, previous:number) {
             <p v-if="job.state === 'running' && !job.current && item.next_at - now > 2000 && !job.cooldownUntil" class="text-xs text-muted-foreground">
               Следующая отправка после {{ new Date(item.next_at).toLocaleTimeString('ru') }}
             </p>
-            <BatchCardFooter :job="job" :ready="item.ready" :busy="busy" :held="!!item.hold" :now="now" @control="control" />
+            <BatchCardFooter :job="job" :option="namedBatches.get(job.batch)" :ready="item.ready" :busy="busy" :held="!!item.hold" :now="now" @control="control" />
           </template>
         </article>
       </div>
@@ -235,7 +245,7 @@ function unassign(name:string, previous:number) {
         </div>
       </div>
     </section>
-    <BatchPicker v-if="picker" :account="picker.account" :previous="picker.previous" :assigned-to="assignedTo" :queued-batches="queuedBatches" :sent-batches="sentBatches" @close="picker=undefined" @saved="emit('assignmentsChanged', $event)" />
+    <BatchPicker v-if="picker && pickerAccount" :account="pickerAccount" :previous="picker.previous" :assigned-to="assignedTo" :queued-batches="queuedBatches" :used-batches="usedBatches" @close="picker=undefined" @saved="emit('assignmentsChanged', $event)" />
     <QuickReplyDialog v-model:open="repliesOpen" telegram :operator="account" :draft-text="text" :draft-files="files" :grouped="attachmentMode === 'grouped'" :apply="useReply" />
   </div>
 </template>
@@ -253,10 +263,10 @@ function unassign(name:string, previous:number) {
 }
 @media (min-width:64rem) {
   .batch-layout { grid-template-columns: auto minmax(0,1fr) clamp(15rem,17.56vw,17.5625rem); }
-  .account-heading { margin-top:80px; min-height:64px; }
+  .account-heading { min-height:64px; }
 }
 @media (max-height:38rem) {
-  .account-heading { margin-top:0; min-height:unset; }
+  .account-heading { min-height:unset; }
   .batch-layout { overflow-y:auto; }
 }
 </style>

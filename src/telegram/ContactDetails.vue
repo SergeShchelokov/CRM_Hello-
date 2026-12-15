@@ -23,6 +23,7 @@ const facts = computed(() => {
       </Avatar>
       <div class="min-w-0"><h3 class="break-words font-semibold">{{ chat.title || chat.recipient }}</h3>
         <a v-if="chat.username" :href="'https://t.me/'+encodeURIComponent(chat.username)" target="_blank" rel="noopener noreferrer" class="break-all text-sm underline">@{{ chat.username }}</a>
+        <p v-if="chat.isContact" class="text-xs text-muted-foreground">В контактах Telegram</p>
       </div>
     </div>
     <a v-if="chat.profile?.instagramUrl" :href="chat.profile.instagramUrl" target="_blank" rel="noopener noreferrer" class="block text-sm underline">Instagram · {{ chat.profile.instagram }}</a>

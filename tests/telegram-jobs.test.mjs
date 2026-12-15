@@ -33,6 +33,34 @@ test('local copies show only the chosen sent targets and disappear when the chat
   }
 })
 
+test('daily count uses unique confirmed recipients and rolls over at midnight in Yekaterinburg', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-daily-count-'))
+  const file = join(dir, 'queue.sqlite')
+  let time = Date.parse('2026-12-10T18:59:59Z')
+  const jobs = openJobs(file, 'first', () => assert.fail('Daily count does not access Telegram'), () => time)
+  const fixture = new DatabaseSync(file)
+  try {
+    const addJob = fixture.prepare("INSERT INTO campaigns(id,batch,account,text,photo,state,created) VALUES (?,?,?,'','','paused',?)")
+    addJob.run(1, 35, 'first', time)
+    addJob.run(2, 36, 'second', time)
+    fixture.exec(`INSERT INTO targets(campaign_id,peer,profile,state,chat_id) VALUES
+      (1,'old_handle','{}','sent',101), (2,'new_handle','{}','sent',101),
+      (1,'no_id','{}','sent',NULL), (1,'pending','{}','pending',102),
+      (1,'skipped','{}','skipped',103), (2,'late','{}','uncertain',104)`)
+    assert.equal(jobs.summary().dailySent, 2)
+    time += 1000
+    assert.equal(jobs.summary().dailySent, 0)
+    jobs.control(36, 'sent', 'late', 2)
+    assert.equal(jobs.summary().dailySent, 1)
+    time += 24 * 60 * 60 * 1000
+    assert.equal(jobs.summary().dailySent, 0)
+  } finally {
+    fixture.close()
+    await jobs.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 function deferred() { let resolve; const promise=new Promise(r=>{resolve=r}); return {promise,resolve} }
 
 test('attachment drafts validate both modes and clean up partial uploads', async () => {
@@ -405,6 +433,41 @@ test('manual repeat of a delivered batch resends once per peer and resumes just 
     assert.equal(work.savedDialogs('first').length, 2)
     assert.deepEqual(work.summary().sentBatches, [36])
   } finally { await work.close() }
+})
+
+test('a saved batch can resume only the stopped source recipients and never starts on assignment', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-saved-batch-'))
+  const file = join(dir, 'queue.sqlite')
+  const delivered = []
+  let time = 1000
+  const session = () => ({ isReady: () => true,
+    prepare: async peer => ({ id: { one: 1, two: 2, three: 3 }[peer], peer }),
+    sendFirst: async dialog => { delivered.push(dialog.peer) },
+  })
+  const work = openJobs(file, 'first', session, () => time)
+  try {
+    const source = batch(35, 'one', 'two', 'three')
+    work.assign('first', 35, null)
+    work.startAssigned(work.summary().assignments, [source], 'message', '', 1)
+    await work.tick()
+    work.control(35, 'stop')
+    const raw = new DatabaseSync(file)
+    try {
+      raw.prepare('INSERT INTO saved_batches(number,name,source_batch,source_round,contacts) VALUES(-1,?,35,0,?)')
+        .run('Непопавшие в очередь', JSON.stringify(source.contacts.slice(1)))
+    } finally { raw.close() }
+    const catalog = [...work.savedBatches(), source]
+    assert.equal(catalog[0].contacts.length, 2)
+    assert.throws(() => work.assign('first', -12, null))
+    work.addAccount('second')
+    work.assign('second', -1, null)
+    await work.tick()
+    assert.deepEqual(delivered, ['one'])
+    work.startAssigned(work.summary().assignments, catalog, 'message', '', 1)
+    for (let i = 0; i < 2; i++) { time += 2000; await work.tick() }
+    assert.deepEqual(delivered, ['one', 'two', 'three'])
+    assert.equal(work.summary().jobs[0].state, 'done')
+  } finally { await work.close(); rmSync(dir, { recursive: true }) }
 })
 
 test('a run with no confirmed delivery leaves the batch available for another account', async () => {
