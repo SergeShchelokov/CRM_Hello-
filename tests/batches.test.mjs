@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { usedBatchNumbers } from '../src/telegram/workspace.ts'
 import { readyBatches } from '../server/workbook-batches.mjs'
 import { batchProgress, canSendFirst, makeLead } from '../src/demo.ts'
+
+test('the picker marks full and partial deliveries across accounts and attempts', () => {
+  const jobs = [
+    { batch: 39, account: 'second', state: 'stopped', sent: 0 },
+    { batch: 39, account: 'first', state: 'stopped', sent: 11 },
+    { batch: 40, account: 'first', state: 'paused', sent: 0 },
+    { batch: 41, account: 'second', state: 'stopped', sent: 0, skipped: 40 },
+    { batch: 43, account: 'second', state: 'running', sent: 1 },
+  ]
+  assert.deepEqual(usedBatchNumbers({ sentBatches: [42], jobs }), new Set([39, 42, 43]))
+  assert.deepEqual(usedBatchNumbers({ sentBatches: [42], directSentBatches: [-1, 35, 39], jobs }), new Set([-1, 35, 39, 42, 43]))
+})
 
 const header = { values: ['Instagram', 'Личный Telegram', '', '', '', '', '', '', '', 'Пачка'] }
 function contact(number, batch) {

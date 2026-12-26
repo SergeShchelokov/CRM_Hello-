@@ -38,6 +38,6 @@ watch([src, () => props.message.spoiler], () => { broken.value = false; revealed
     <a v-if="media.view === 'file' || broken" :href="src" :download="media.name"
       class="block break-all text-sm font-medium underline underline-offset-2">Скачать · {{ media.name }}</a>
   </div>
-  <a v-else-if="message.label.includes('Telegram')" :href="'tg://user?id=' + chatId" class="text-sm underline">{{ message.label }}</a>
+  <a v-else-if="message.label.includes('Telegram')" :href="chatId.startsWith('-100') ? 'https://t.me/c/' + chatId.slice(4) + '/' + Math.floor(message.id / 1048576) : 'tg://user?id=' + chatId" class="text-sm underline">{{ message.label }}</a>
   <p v-else class="whitespace-pre-wrap break-words text-sm font-medium">{{ message.label || 'Файл недоступен' }}</p>
 </template>

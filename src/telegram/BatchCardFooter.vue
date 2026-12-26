@@ -1,24 +1,34 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { CirclePlay } from '@lucide/vue'
-import type { Campaign } from './workspace'
+import { CirclePlay, Clock3 } from '@lucide/vue'
+import type { BatchOption, Campaign } from './workspace'
 
-const props = defineProps<{ assigned?: number; job?: Campaign; ready: boolean; busy: boolean; held?: boolean; now: number }>()
-const emit = defineEmits<{ choose: []; control: [job: Campaign, action: 'resume' | 'pause'] }>()
+const props = defineProps<{ assigned?: number; option?: BatchOption; job?: Campaign; ready: boolean; busy: boolean; held?: boolean; now: number; waitUntil?: number | null; singleRefill?: boolean }>()
+const emit = defineEmits<{ choose: []; control: [job: Campaign, action: 'resume' | 'pause' | 'schedule'] }>()
 const batch = computed(() => props.job?.batch ?? props.assigned)
+const batchLabel = computed(() => props.option?.name ?? `Пачка №${batch.value}`)
 const paused = computed(() => props.job?.state === 'paused' || props.held)
 const named = computed(() => batch.value !== undefined && !paused.value)
 const peer = computed(() => (paused.value ? '' : props.job?.current) || props.job?.lastSent)
 const sent = computed(() => props.job?.sent ?? 0)
-const remaining = computed(() => props.job ? props.job.total - props.job.sent - props.job.skipped : 40)
+const remaining = computed(() => props.job ? props.job.total - props.job.sent - (props.job.round < 0 ? 0 : props.job.skipped) : props.option?.count ?? 40)
 const minutes = computed(() => {
   if (props.job?.cooldownUntil) return Math.max(0, Math.ceil((props.job.cooldownUntil - props.now) / 60_000))
   return sent.value < 20 ? 30 : 0
 })
 const cooling = computed(() => (props.job?.cooldownUntil ?? 0) > props.now)
-const actionLabel = computed(() => (paused.value ? 'Продолжить пачку ' : 'Приостановить пачку ') + batch.value)
+const deadline = computed(() => Math.max(props.waitUntil ?? 0, props.job?.resumeAfter ?? 0))
+const deadlineFormat = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Asia/Yekaterinburg', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit',
+})
+const countdown = computed(() => {
+  const seconds = Math.max(0, Math.ceil((deadline.value - props.now) / 1000))
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':')
+})
+const actionLabel = computed(() => (paused.value ? 'Продолжить: ' : 'Приостановить: ') + batchLabel.value)
 const progressLabel = computed(() => {
-  const name = props.job ? actionLabel.value : `Пачка №${batch.value}`
+  const name = props.job ? actionLabel.value : batchLabel.value
   let label = `${name}. Отправлено ${sent.value}, осталось ${remaining.value}.`
   if (props.job?.skipped) label += ` Исключено ${props.job.skipped}.`
   if (cooling.value) label += ` До второй половины ${minutes.value} мин.`
@@ -27,14 +37,39 @@ const progressLabel = computed(() => {
 </script>
 
 <template>
-  <div class="flex min-w-0 items-center justify-between gap-2" :class="{ 'flex-1': !batch }">
-    <button type="button" class="inline-flex shrink-0 items-center gap-2 rounded-md px-3 py-1 text-base leading-6 outline-offset-2 enabled:cursor-pointer enabled:hover:brightness-110"
+  <div v-if="deadline" class="flex flex-col gap-1.5">
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg bg-muted px-2.5 py-1.5 dark:bg-[#222224]">
+      <span class="inline-flex items-center gap-1.5 text-sm font-medium text-amber-800 dark:text-amber-300">
+        <Clock3 class="size-4" aria-hidden="true" />
+        <span role="timer" aria-label="Осталось до конца ожидания Telegram" class="tabular-nums">{{ countdown }}</span>
+      </span>
+      <time :datetime="new Date(deadline).toISOString()" class="text-xs text-muted-foreground">
+        До {{ deadlineFormat.format(deadline) }} ЕКБ
+      </time>
+    </div>
+    <div v-if="job" class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
+      <span class="font-medium">{{ batchLabel }} · {{ sent }} из {{ job.total }}</span>
+      <span v-if="job.resumeAfter" class="text-lime-800 dark:text-[#a3e000]">
+        {{ deadline <= now && !ready ? 'Ждём подключения' : 'Автопродолжение' }} · ещё {{ remaining }}
+      </span>
+      <span v-else-if="paused" class="text-muted-foreground">На паузе</span>
+      <button v-if="singleRefill && paused && !held && !job.uncertain.length" type="button"
+        class="rounded-md bg-secondary px-2 py-1 text-secondary-foreground enabled:cursor-pointer enabled:hover:brightness-110 disabled:opacity-50"
+        :disabled="busy || (!job.resumeAfter && deadline <= now)"
+        :aria-label="(job.resumeAfter ? 'Отменить автопродолжение' : 'Продолжить после ожидания') + ' · ' + batchLabel"
+        @click="emit('control', job, job.resumeAfter ? 'pause' : 'schedule')">
+        {{ job.resumeAfter ? 'Отменить' : 'Продолжить после ожидания' }}
+      </button>
+    </div>
+  </div>
+  <div v-if="!deadline || !job" class="flex min-w-0 items-center justify-between gap-2" :class="{ 'flex-1': !batch }">
+    <button type="button" class="inline-flex min-w-0 items-center gap-2 rounded-md px-3 py-1 text-base leading-6 outline-offset-2 enabled:cursor-pointer enabled:hover:brightness-110"
       :class="named ? 'h-10 bg-muted font-normal text-lime-800 dark:bg-[#222224] dark:text-[#a3e000]' : 'bg-secondary font-medium text-secondary-foreground dark:bg-[#2c2c31] dark:text-white'"
-      :disabled="!!job || busy || !ready" :aria-label="job ? 'Пачка №' + job.batch : named ? 'Изменить пачку ' + batch : 'Назначить пачку'"
+      :disabled="!!job || busy || !ready" :aria-label="job ? batchLabel : named ? 'Изменить: ' + batchLabel : 'Назначить пачку'"
       @click="emit('choose')">
       <span v-if="named" class="grid size-5 place-items-center rounded-full bg-[#a5db16]"><img src="@/assets/batches/batch-named-check.svg" alt=""></span>
       <span v-else class="grid size-6 place-items-center"><img src="@/assets/batches/batch-clip.svg" alt="" class="invert dark:invert-0"></span>
-      {{ named ? 'Пачка ' + batch : 'Пачка' }}
+      <span class="truncate">{{ named ? (option?.name ?? 'Пачка ' + batch) : 'Пачка' }}</span>
     </button>
 
     <template v-if="batch">

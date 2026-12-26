@@ -1,5 +1,22 @@
 import { onDeactivated, onUnmounted, ref, type Ref } from 'vue'
 import { useEventListener } from '@vueuse/core'
+import type { TelegramChat } from './api'
+
+// Draft keys are local selection keys, never Telegram chat IDs.
+export const draftKey = (peer: string) => 'draft:' + peer.toLowerCase()
+
+export function reconcileSelection(selected: Set<string>, chats: TelegramChat[], drafts: {peer: string}[], checkedPeers: string[] = []) {
+  const next = new Set<string>()
+  const checked = new Set(checkedPeers.map(draftKey).filter(key => selected.has(key)))
+  for (const chat of chats) {
+    if (selected.has(chat.id) || (!chat.group && chat.username && checked.has(draftKey(chat.username)))) next.add(chat.id)
+  }
+  for (const draft of drafts) {
+    const id = draftKey(draft.peer)
+    if (selected.has(id)) next.add(id)
+  }
+  return next
+}
 
 export function useChatSelection(list: Ref<HTMLElement | undefined>) {
   const selected = ref(new Set<string>())
@@ -103,5 +120,5 @@ export function useChatSelection(list: Ref<HTMLElement | undefined>) {
   useEventListener(document, 'visibilitychange', () => { if (document.hidden) end() })
   onDeactivated(end)
   onUnmounted(end)
-  return { selected,toggle,down,move,end,selectAllKey }
+  return { selected,toggle,down,move,end,selectAllKey,toggleAll }
 }

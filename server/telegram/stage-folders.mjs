@@ -1,14 +1,19 @@
-export const stageFolderLabels = ['1 этап', '2 этап', '3 этап', 'Дубль']
+const labels = ['1 этап', '2 этап', '3 этап', 'Дубль']
 
-function stageName(name) {
-  const text = (name?.text?.text ?? '').normalize('NFKC').toLowerCase().replace(/[\uFE0F\u20E3]/gu, '').trim()
+export { labels as stageFolderLabels }
+
+// Existing workspaces can first sync after the original stages have already been renamed.
+const currentStages = new Map([['биохимия', labels[0]], ['чекап выбор', labels[1]], ['актив', labels[2]]])
+
+function stageName(title) {
+  const text = title.normalize('NFKC').toLowerCase().replace(/[\uFE0F\u20E3]/gu, '').trim()
   if (text === 'дубль') return 'Дубль'
   // Match the entire folder title. NFKC expands Ⅱ to II and № to No.
   const match = /^(0?[1-3]|i{1,3})(?:\s*[-‐‑–]\s*й)?\s*этап$/u.exec(text)
     ?? /^этап\s*(?:no\.?\s*|#\s*)?(0?[1-3]|i{1,3})$/u.exec(text)
   if (!match) return
   const numeral = match[1]
-  return stageFolderLabels[(numeral.startsWith('i') ? numeral.length : Number(numeral)) - 1]
+  return labels[(numeral.startsWith('i') ? numeral.length : Number(numeral)) - 1]
 }
 
 // TDLib chat_lists is membership. A chat position alone does not imply membership.
@@ -17,7 +22,11 @@ export function createStageFolders(client, ready, openMember) {
   const members = new Map()
   const pending = new Set()
   let catalogKnown = false
+  let lastCatalog
+  let bindings = new Map()
+  let saveBindings
   let bootstrapAt = 0
+  let changedDuringRead
   let draining = false
 
   function matches(id, folder) {
@@ -53,22 +62,32 @@ export function createStageFolders(client, ready, openMember) {
   function update(event) {
     if (event._ === 'updateChatFolders') {
       catalogKnown = true
-      const keep = new Set()
+      lastCatalog = event
+      const next = new Map()
       for (const info of event.chat_folders) {
-        const label = stageName(info.name)
+        const label = info.name?.text?.text
         if (!label) continue
-        keep.add(info.id)
+        const slot = bindings.get(info.id) ?? stageName(label) ?? currentStages.get(label.trim().toLowerCase())
+        if (!slot) continue
+        next.set(info.id, slot)
         const folder = folders.get(info.id) ?? { id: info.id, loaded: false, busy: false, retryAt: 0 }
         folder.label = label
+        folder.slot = slot
         folders.set(info.id, folder)
       }
-      for (const id of folders.keys()) if (!keep.has(id)) folders.delete(id)
+      for (const id of folders.keys()) if (!next.has(id)) folders.delete(id)
+      if (next.size !== bindings.size || [...next].some(([id, slot]) => bindings.get(id) !== slot)) {
+        saveBindings?.([...next])
+      }
+      bindings = next
       sync()
     } else if (event._ === 'updateNewChat') {
+      changedDuringRead?.add(event.chat.id)
       setLists(event.chat.id, event.chat.chat_lists)
       void drain()
     } else if (event.chat_list?._ === 'chatListFolder' && event.chat_id > 0) {
       const id = event.chat_id, folder = event.chat_list.chat_folder_id
+      changedDuringRead?.add(id)
       if (event._ === 'updateChatAddedToList') {
         if (!members.has(id)) members.set(id, new Set())
         members.get(id).add(folder)
@@ -107,18 +126,41 @@ export function createStageFolders(client, ready, openMember) {
   }
   async function bootstrap() {
     bootstrapAt = Infinity
+    const previous = lastCatalog
+    const current = () => ready() && previous === lastCatalog
+    changedDuringRead = new Set()
     try {
       const state = await client.invoke({ _: 'getCurrentState' })
-      if (!ready() || catalogKnown) return
-      for (const event of state.updates) {
-        if (event._ === 'updateNewChat' && !members.has(event.chat.id)) setLists(event.chat.id, event.chat.chat_lists)
+      if (!current()) return
+      const catalog = state.updates.findLast(event => event._ === 'updateChatFolders')
+      const chats = state.updates.filter(event => event._ === 'updateNewChat' && event.chat.id > 0)
+      const entries = [...(catalog?.chat_folders ?? [])]
+      // A chat can report a folder before it appears in the catalog. Verify its ID and title with TDLib.
+      const known = new Set(entries.map(folder => folder.id))
+      for (const { chat } of chats) {
+        for (const list of chat.chat_lists ?? []) {
+          const id = list.chat_folder_id
+          if (list._ !== 'chatListFolder' || !(id > 0) || known.has(id)) continue
+          known.add(id)
+          const folder = await client.invoke({ _: 'getChatFolder', chat_folder_id: id }).catch(() => null)
+          if (!current()) return
+          if (folder?.name?.text?.text) entries.push({ id, name: folder.name })
+        }
       }
-      update(state.updates.find(event => event._ === 'updateChatFolders') ?? { _: 'updateChatFolders', chat_folders: [] })
+      for (const { chat } of chats) {
+        if (!changedDuringRead.has(chat.id)) setLists(chat.id, chat.chat_lists)
+      }
+      if (catalog || entries.length) update({ _: 'updateChatFolders', chat_folders: entries })
+      else catalogKnown = true
     } catch { bootstrapAt = Date.now() + 15000 }
+    finally {
+      changedDuringRead = undefined
+      if (bootstrapAt === Infinity) bootstrapAt = Date.now() + 60000
+    }
   }
   function sync() {
     if (!ready()) return
-    if (!catalogKnown && Date.now() >= bootstrapAt) void bootstrap()
+    if (Date.now() >= bootstrapAt && (!catalogKnown || (bindings.size && new Set(bindings.values()).size < labels.length))) void bootstrap()
     for (const folder of folders.values()) {
       if (!folder.loaded && !folder.busy && Date.now() >= folder.retryAt) {
         folder.retryAt = 0
@@ -129,23 +171,37 @@ export function createStageFolders(client, ready, openMember) {
   }
   return {
     update, sync,
+    bindAccount(saved, save) {
+      bindings = new Map(saved)
+      saveBindings = save
+      if (lastCatalog) update(lastCatalog)
+    },
     snapshot() {
       sync()
-      return stageFolderLabels.map(label => {
-        const group = [...folders.values()].filter(folder => folder.label === label)
-        const ids = group.map(folder => folder.id)
-        const tab = { label, ids, id: ids[0] ?? null }
-        if (!group.length) return { ...tab, status: catalogKnown ? 'missing' : 'loading' }
-        if (group.some(folder => folder.retryAt)) return { ...tab, status: 'error' }
-        const loading = group.some(folder => !folder.loaded) || [...pending].some(id => ids.some(folderId => matches(id, folderId)))
-        return { ...tab, status: loading ? 'loading' : 'ready' }
+      return labels.flatMap(slot => {
+        const groups = new Map()
+        for (const folder of folders.values()) {
+          if (folder.slot !== slot) continue
+          // Keep the legacy combined tab for equivalent stage numerals only.
+          const key = stageName(folder.label) ?? folder.id
+          if (!groups.has(key)) groups.set(key, [])
+          groups.get(key).push(folder)
+        }
+        if (!groups.size) return [{ slot, label: slot, ids: [], id: null, status: catalogKnown ? 'missing' : 'loading' }]
+        return [...groups.values()].map(group => {
+          const ids = group.map(folder => folder.id)
+          const tab = { slot, label: group[0].label, ids, id: ids[0] }
+          if (group.some(folder => folder.retryAt)) return { ...tab, status: 'error' }
+          const loading = group.some(folder => !folder.loaded) || [...pending].some(id => ids.some(folderId => matches(id, folderId)))
+          return { ...tab, status: loading ? 'loading' : 'ready' }
+        })
       })
     },
     idsFor: id => [...(members.get(id) ?? [])].filter(folder => folders.has(folder)),
-    validate(chat, selected, label) {
+    validate(chat, selected, slot) {
       const ids = Array.isArray(selected) ? selected : [selected]
-      return stageFolderLabels.includes(label) && chat.chat_lists?.some(list => list._ === 'chatListFolder'
-        && ids.includes(list.chat_folder_id) && folders.get(list.chat_folder_id)?.label === label) === true
+      return labels.includes(slot) && chat.chat_lists?.some(list => list._ === 'chatListFolder'
+        && ids.includes(list.chat_folder_id) && folders.get(list.chat_folder_id)?.slot === slot) === true
     },
   }
 }

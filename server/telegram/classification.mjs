@@ -1,3 +1,5 @@
+import { messageText } from './media.mjs'
+
 const offer = /сотрудничеств|сотруднича|коллаборац|рассмотреть предложени|интересен проект|интересно предложени|интересует предложени/
 const optOut = /не пишите|больше не беспокойте|не беспокойте меня|удалите мой контакт|не присылайте (?:мне )?(?:сообщени|предложени)/
 const decline = /не\s*интерес(?:но|ует|ен|на)|не\s*актуальн|не заинтересован|не подходит предложение|не рассматрива[юе]|отказываюсь|вынужден[аы]? отказаться|не (?:беру|берем) рекламу|не (?:сотрудничаю|готов[аы]? (?:обсудить|обсуждать|к сотрудничеству|сотрудничать))|не присылайте[^.!?]{0,32}(?:бриф|условия|подробности)/
@@ -27,11 +29,11 @@ export function isOffer(text, first = false) {
   return (first || offer.test(lower)) && !(question.includes('?') && /бартер|бюджет|срок|стоимост|дата публикации/.test(question))
 }
 
-const replyContent = /^message(?:Text|Photo|Video|VideoNote|Audio|VoiceNote|Document|Sticker|AnimatedEmoji|Animation|Contact|Location|Venue|Poll|Dice|PaidMedia|Story)$/
+export const replyContent = /^message(?:Text|RichMessage|Photo|Video|VideoNote|Audio|VoiceNote|Document|Sticker|AnimatedEmoji|Animation|Contact|Location|Venue|Poll|Dice|PaidMedia|Story)$/
 
 export function classifyMessage(item, automatic, question, optedOut) {
   if (!replyContent.test(item.content?._)) return
-  const text = item.content.text?.text ?? item.content.caption?.text ?? ''
+  const text = messageText(item.content)
   if (item.is_outgoing) return { automatic, question: isOffer(text), optedOut }
   const refused = optedOut || optOut.test(text.toLocaleLowerCase('ru'))
   const intent = refused ? 'declined' : replyIntent(text, question)

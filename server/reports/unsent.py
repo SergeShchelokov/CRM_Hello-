@@ -61,8 +61,26 @@ def read_queue(path):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         jobs = [dict(row) for row in db.execute("SELECT id,batch,created,delivery_round,state FROM campaigns ORDER BY id")]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='saved_batches'").fetchone():
+            saved = {row["number"]: row for row in db.execute("SELECT number,source_batch,contacts FROM saved_batches")}
+            for job in jobs:
+                entry = saved.get(job["batch"])
+                if entry:
+                    job["batch"] = entry["source_batch"]
+                    job["members"] = {p["instagram"].strip().casefold() for p in json.loads(entry["contacts"])}
         targets = [dict(row) for row in db.execute("""SELECT campaign_id,delivery_round,peer,chat_id,state
             FROM targets ORDER BY campaign_id,rowid""")]
+        # A refill campaign grows one contact at a time and may cover only a slice of a batch.
+        if any(j["delivery_round"] < 0 for j in jobs):
+            active = {j["delivery_round"] for j in jobs if j["delivery_round"] < 0 and j["state"] in ("running", "paused")}
+            jobs = [j for j in jobs if j["delivery_round"] not in active]
+            members = defaultdict(set)
+            for row in db.execute("""SELECT campaign_id,profile FROM targets WHERE delivery_round<0
+                    AND state='skipped' AND reason<>'Повтор контакта'"""):
+                members[row["campaign_id"]].add(json.loads(row["profile"])["instagram"].strip().casefold())
+            for job in jobs:
+                if job["delivery_round"] < 0:
+                    job["members"] = members[job["id"]]
     db.close()
     return jobs, targets
 
@@ -140,8 +158,13 @@ def process(db_path, workbook, output, state, backfill_ids=()):
         if new:
             rows = source_batches(workbook, {j["batch"] for j in new})
             for j in new:
+                entries = rows[j["batch"]]
+                if "members" in j:
+                    entries = [r for r in entries if r[0][0].strip().casefold() in j["members"]]
+                    if len(entries) != len(j["members"]):
+                        raise ValueError("Состав сохранённой пачки отличается от исходной таблицы")
                 db.execute("INSERT INTO snapshots(id,rows_json) VALUES (?,?)",
-                           (j["id"],json.dumps(rows[j["batch"]],ensure_ascii=False)))
+                           (j["id"],json.dumps(entries,ensure_ascii=False)))
         groups = defaultdict(list)
         initial_ids = set(backfill_ids)
         if not initial_ids.issubset({j["id"] for j in jobs}):

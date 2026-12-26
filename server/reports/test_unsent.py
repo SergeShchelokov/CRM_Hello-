@@ -16,6 +16,40 @@ def author(i):
 
 
 class UnsentReports(TestCase):
+    def test_refill_uses_only_processed_rows_after_last_segment(self):
+        from unsent import read_queue
+        with TemporaryDirectory() as temp:
+            queue = Path(temp) / "live.sqlite"
+            with closing(sqlite3.connect(queue)) as db:
+                db.executescript("""CREATE TABLE campaigns(id,batch,created,delivery_round,state);
+                    CREATE TABLE targets(campaign_id,delivery_round,peer,chat_id,state,profile,reason);
+                    INSERT INTO campaigns VALUES(1,50,100,-1,'done'),(2,51,100,-1,'running');
+                    INSERT INTO targets VALUES(1,-1,'peer1',NULL,'skipped','{"instagram":"@author1"}','Адресат недоступен'),
+                        (2,-1,'peer2',22,'skipped','{"instagram":"@author2"}','Повтор контакта');""")
+                self.assertEqual(read_queue(queue)[0], [])
+                db.execute("UPDATE campaigns SET state='done'")
+                db.commit()
+            jobs, _ = read_queue(queue)
+            self.assertEqual([job["members"] for job in jobs], [{"@author1"}, set()])
+
+    def test_saved_batch_reports_only_its_members_under_the_source_number(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            queue, state, out = root/"live.sqlite", root/"state.sqlite", root/"pdf"
+            with closing(sqlite3.connect(queue)) as db:
+                db.executescript("""CREATE TABLE campaigns(id,batch,created,delivery_round,state);
+                    CREATE TABLE targets(campaign_id,delivery_round,peer,chat_id,state);
+                    CREATE TABLE saved_batches(number,source_batch,contacts);
+                    INSERT INTO campaigns VALUES(1,-1,100,0,'stopped');
+                    INSERT INTO targets VALUES(1,0,'peer2',NULL,'pending');""")
+                db.execute("INSERT INTO saved_batches VALUES(-1,35,?)", (json.dumps([{"instagram":"@author2"}]),))
+                db.commit()
+            with patch("unsent.source_batches", return_value={35:[author(1),author(2)]}):
+                process(queue, root/"unused.xlsx", out, state)
+            with closing(sqlite3.connect(state)) as ledger:
+                sections = json.loads(ledger.execute("SELECT sections FROM reports").fetchone()[0])
+                self.assertEqual(sections, {"35":[author(2)]})
+
     def test_combined_initial_export_and_retries(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

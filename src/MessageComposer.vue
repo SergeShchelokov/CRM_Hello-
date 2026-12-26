@@ -7,6 +7,7 @@ import LinkTextField from './telegram/LinkTextField.vue'
 import { readDraft } from './telegram/text-links.mjs'
 import ChatEmojiPicker from './telegram/ChatEmojiPicker.vue'
 import type { AttachmentMode } from './telegram/api'
+import type { SendReplyQueue } from './telegram/quick-reply-queue'
 import LinkedText from './telegram/LinkedText.vue'
 import AttachmentStrip from './AttachmentStrip.vue'
 import { attachmentError, templateAttachmentError, quickReplyCommand, useQuickReplies, type QuickReply } from './quickReplies'
@@ -14,6 +15,7 @@ import { attachmentError, templateAttachmentError, quickReplyCommand, useQuickRe
 const props = defineProps<{
   label: string; large?: boolean; compact?: boolean; disabled?: boolean; operator?: string
   sendOnEnter?: () => void | Promise<void>
+  sendQueue?: SendReplyQueue; premium?: boolean
 }>()
 const text = defineModel<string>('text', { required: true })
 const images = defineModel<File[]>('images', { required: true })
@@ -63,6 +65,10 @@ function insertEmoji(emoji: string) {
   mainField.value?.insertText(emoji)
 }
 function useReply(reply: QuickReply) {
+  if (reply.attachmentMode === 'interactive' && !props.sendQueue) {
+    fileError.value = 'Интерактивные ответы доступны в личном чате.'
+    return false
+  }
   if (!setFiles([...reply.images], templateAttachmentError)) return false
   text.value = reply.text
   if (attachmentMode.value) attachmentMode.value = reply.attachmentMode ?? 'grouped'
@@ -125,7 +131,7 @@ async function handleEnter(event: KeyboardEvent) {
     </div>
     <input ref="filePicker" type="file" multiple :accept="compact ? undefined : 'image/*'" class="hidden" aria-label="Выбрать вложения" @change="attach($event)">
     <QuickReplyDialog v-model:open="quickOpen" :operator="operator" :telegram="Boolean(compact)" :draft-text="command === undefined ? text : ''"
-      :draft-files="images" :grouped="attachmentMode !== 'separate'" :apply="useReply" @closed="afterQuickReplies" />
+      :draft-files="images" :draft-interactive="attachmentMode === 'interactive'" :grouped="attachmentMode !== 'separate'" :apply="useReply" :send-queue="sendQueue" @closed="afterQuickReplies" />
     <ul v-if="suggestionsOpen && matching.length" aria-label="Подходящие быстрые ответы" class="max-h-40 overflow-y-auto rounded-xl border bg-card p-1">
       <li v-for="reply in matching" :key="reply.shortcut">
         <button type="button" class="block w-full truncate rounded-lg p-2 text-left text-sm hover:bg-muted focus-visible:outline-2" @click="useReply(reply) && focusText()">
@@ -133,6 +139,10 @@ async function handleEnter(event: KeyboardEvent) {
         </button>
       </li>
     </ul>
+    <div v-if="attachmentMode === 'interactive'" class="flex items-center gap-2 text-xs text-muted-foreground">
+      <span role="status">{{ premium ? 'Telegram · раскрывающиеся разделы' : 'Telegram · сворачиваемые цитаты без Premium' }}</span>
+      <button type="button" class="ml-auto underline" @click="attachmentMode = 'grouped'">Обычный текст</button>
+    </div>
     <AttachmentStrip v-if="images.length" :files="images" v-model:attachment-mode="attachmentMode" label="Прикреплённые файлы"
       @remove="index => images = images.filter((_, i) => i !== index)" />
     <p v-if="fileError || draftFileIssue" role="alert" class="text-xs text-destructive">{{ fileError || draftFileIssue }}</p>

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -13,8 +14,9 @@ import { readDraft } from '../../src/telegram/text-links.mjs'
 import { pastedEmojis } from './paste-emojis.mjs'
 
 const apiPrefix = '/api/telegram-test'
-const simulationActions = new Set(['assign-batch', 'open-batch-chats', 'start-assigned', 'control', 'stop-all', 'qa-skip-rest',
-  'send', 'view', 'chat-status', 'pinned-messages', 'message-options', 'emoji-catalog', 'emoji-resolve', 'emojis', 'paste-emojis'])
+const simulationActions = new Set(['assign-batch', 'open-batch-chats', 'start-assigned', 'control', 'pause-all', 'stop-all',
+  'prepare-refill', 'refill-template', 'start-refill', 'qa-skip-rest', 'send', 'view', 'chat-status',
+  'pinned-messages', 'message-options', 'emoji-catalog', 'emoji-resolve', 'emojis', 'paste-emojis'])
 const maxBodyBytes = 7 * 1024 * 1024
 
 function json(response, status, payload) {
@@ -72,7 +74,7 @@ async function readBody(request) {
 }
 
 export function telegramTestPlugin(env, createSession = createTestSession, qa) {
-  const settings = qa ? { account: qa.accounts[0].account, ready: true } : readTelegramSettings(env)
+  const settings = qa ? { account: qa.accounts[0].account, ready: true } : { ...readTelegramSettings(env), historyGroup: env.CRM_TELEGRAM_HISTORY_GROUP }
   const workspaceMode = Boolean(qa || (env.CRM_TELEGRAM_INBOX_PEER && settings.account))
   // Vite can configure the replacement before shutting down the old server.
   const devServers = []
@@ -82,7 +84,29 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
     const simulation = qa?.open()
     if (qa && !simulation) throw new Error('Не удалось запустить симулятор QA.')
     const dir = simulation ? simulation.directory : join(process.env.LOCALAPPDATA || homedir(), 'SearchBlogers', 'Workspace')
+    const identityStreams = new Set()
+    const changedAccounts = new Set()
+    let identityTimer
+    function identityChanged(account) {
+      if (!identityStreams.size) return
+      changedAccounts.add(account)
+      if (identityTimer) return
+      identityTimer = setTimeout(() => {
+        identityTimer = undefined
+        const event = 'data: ' + JSON.stringify([...changedAccounts]) + '\n\n'
+        changedAccounts.clear()
+        for (const stream of identityStreams) {
+          if (!stream.write(event)) stream.destroy()
+        }
+      }, 50)
+    }
     let jobs, timer
+    // The reply library lives in IndexedDB. Only an explicit preview may request this one template.
+    let draft
+    function currentDraft(id) {
+      if (!draft || draft.id !== id || Date.now() >= draft.expires) throw inputError('Повторите подготовку добора.')
+      return draft
+    }
     let loadedBatches = []
     let catalogRead
     let nextCatalogRead = 0
@@ -106,13 +130,21 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
           config.accountId = user.id
           config.label = user.label
         }, undefined, {
+          identityChanged: () => {
+            if (!stopping && sessions.get(config.account) === session) identityChanged(config.account)
+          },
           accountNotice: notice => {
             if (sessions.get(config.account) === session && !stopping) jobs?.recordAccountNotice(config.account, notice)
+          },
+          stageBindings: () => jobs?.stageBindings(config.account),
+          saveStageBindings: entries => {
+            if (!stopping && sessions.get(config.account) === session) jobs?.saveStageBindings(config.account, entries)
           },
           localBatchCopies: () => jobs?.localBatchCopies(config.account),
           removedIds: () => jobs?.removedDialogIds(config.account),
           localRemovalCursors: () => jobs?.localRemovalCursors(config.account),
           forget: (id, afterId) => workspace().forgetDialog(config.account, id, afterId),
+          checkContact: (id, peer, profile) => jobs?.checkContact(config.account, id, peer, profile),
           remember: id => workspace().rememberContact(config.account, id),
           isBatchAuthor: (id, usernames) => isBatchAuthor(id, usernames),
           markOld: id => workspace().markOldContact(config.account, id),
@@ -135,7 +167,7 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
       if (!workspaceMode) throw inputError('Рабочая область доступна в локальной CRM.')
       if (!jobs) {
         mkdirSync(dir, { recursive: true })
-        jobs = openJobs(join(dir, 'queues.sqlite'), settings.account, sessionFor, simulation?.now)
+        jobs = openJobs(join(dir, 'queues.sqlite'), settings.account, sessionFor, simulation?.now, sessions)
         for (const card of simulation?.accounts ?? []) {
           jobs.saveIdentity(card.account, { id: card.id, label: card.label, usernames: [card.label.replace(/^@/, '').toLowerCase()] })
         }
@@ -149,8 +181,10 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
     }
     async function readCatalog() {
       const batches = await loadBatches(env.CRM_WORKBOOK_PATH)
-      if (workspaceMode) workspace().rememberBatches(batches)
-      return batches
+      if (!workspaceMode) return batches
+      const catalog = [...workspace().savedBatches(), ...batches]
+      workspace().rememberBatches(catalog)
+      return catalog
     }
     async function overview() {
       const work = workspace()
@@ -164,20 +198,24 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
       if (catalogRead) await catalogRead
       isBatchAuthor = work.batchMembership(loadedBatches)
       const data = work.summary()
+      if (simulation) data.accounts = simulation.accounts.map(card => data.accounts.find(row => row.name === card.account))
       if (!restoredAccounts && settings.ready) {
         restoredAccounts = true
         for (const { name, label } of data.accounts) {
           if (label) void sessionFor(name).connect()
         }
       }
-      const rows = simulation ? simulation.accounts.map(card => data.accounts.find(row => row.name === card.account)) : data.accounts
-      const accounts = rows.map(row => {
+      const accounts = data.accounts.map(row => {
         const session = sessions.get(row.name)
         return { ...row, ready: Boolean(session?.isReady()), phase: session?.loginState().phase ?? 'idle',
           profile: session?.ownProfile(), unreadMessages: session?.unreadBatchMessages() ?? 0 }
       })
       const unreadMessages = accounts.reduce((total, row) => total + row.unreadMessages, 0)
-      return { ...data, primary: settings.account, accounts, unreadMessages, ...(simulation && { simulationOffset: simulation.offset }) }
+      const namedBatches = loadedBatches.filter(b => b.name).map(b => ({ number:b.number, name:b.name, count:b.contacts.length }))
+      if (draft && Date.now() >= draft.expires) draft = undefined
+      const refillDraft = draft && { id: draft.id, ready: Boolean(draft.reply), issue: draft.issue,
+        files: draft.reply?.files.length, length: draft.reply && readDraft(draft.reply.text).text.length }
+      return { ...data, refillDraft, namedBatches, primary: settings.account, accounts, unreadMessages, ...(simulation && { simulationOffset: simulation.offset }) }
     }
     server.middlewares.use(async (request, response, next) => {
       const route = request.url?.split('?')[0] ?? ''
@@ -191,13 +229,21 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
 
       const requested = new URL(request.url, 'http://localhost').searchParams.get('account')
       try {
+        if (simulation && requested && !simulation.accounts.some(card => card.account === requested)) throw inputError('Аккаунт отсутствует на стенде.')
+        if (request.method === 'GET' && route === apiPrefix + '/identity-events') {
+          if (stopping) return json(response, 503, { error: 'CRM завершает работу.' })
+          response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' })
+          response.write(': connected\n\n')
+          identityStreams.add(response)
+          response.once('close', () => identityStreams.delete(response))
+          return
+        }
         if (request.method === 'GET' && route === apiPrefix + '/workspace') return json(response,200,await overview())
         if (request.method === 'GET' && route === apiPrefix + '/catalog') {
           const batches = await readCatalog()
-          return json(response,200,batches.filter(b => b.number >= 35).sort((a,b) => a.number-b.number)
-            .map(b => ({ number:b.number, count:b.contacts.length })))
+          return json(response,200,batches.filter(b => b.name || b.number >= 35).sort((a,b) => a.number-b.number)
+            .map(b => ({ number:b.number, name:b.name, count:b.contacts.length })))
         }
-        if (simulation && requested && !simulation.accounts.some(card => card.account === requested)) throw inputError('Аккаунт отсутствует на стенде.')
         if (workspaceMode && !workspace().accounts().some(item => item.name === (requested || settings.account))) throw inputError('Аккаунт не найден.')
         if (request.method === 'GET' && route === apiPrefix + '/chat-folders') {
           if (!requested) throw inputError('Выберите подключённый аккаунт.')
@@ -208,7 +254,7 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
       const session = sessionFor(name)
       if (request.method === 'GET' && route === apiPrefix) return json(response, 200, session.snapshot())
 
-      const media = /^\/api\/telegram-test\/media\/(self|[0-9]+)\/(avatar|[0-9]+)\/([0-9]+)$/.exec(route)
+      const media = /^\/api\/telegram-test\/media\/(self|-?[0-9]+)\/(avatar|[0-9]+)\/([0-9]+)$/.exec(route)
       const emoji = /^\/api\/telegram-test\/emoji-media\/([1-9]\d{0,18})\/(original|preview)$/.exec(route)
       if ((media || emoji) && (request.method === 'GET' || request.method === 'HEAD')) {
         const site = request.headers['sec-fetch-site']
@@ -246,9 +292,20 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
         },
         'open-contact': async body => {
           if (!workspaceMode || !requested) throw inputError('Выберите аккаунт для открытия диалога.')
-          const dialog = await session.openContact(body.userId, body.username)
-          workspace().rememberContact(name, body.userId)
-          return { chatId: String(dialog.id), state: session.snapshot() }
+          const reservation = workspace().reserveContact(name, body.userId, body.username)
+          try {
+            const dialog = await session.openContact(body.userId, body.username)
+            workspace().rememberContact(name, dialog.id)
+            return { chatId: String(dialog.id), state: session.snapshot() }
+          } finally { reservation.release() }
+        },
+        'load-dialog-history': async body => {
+          await session.loadDeferredHistory(body.chatId)
+          return { ok: true }
+        },
+        'group-history': body => {
+          if (!workspaceMode || !requested) throw inputError('Выберите аккаунт.')
+          return session.groupHistory(body.chatId, body.before)
         },
         send: body => session.send(body),
         'deletion-permission': body => session.deletionPermission(body.chatId, body.messageId),
@@ -287,6 +344,11 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
         },
         'add-account': body => { workspace().addAccount(body.name); return overview() },
         control: body => { workspace().control(Number(body.batch),body.action,body.peer,body.campaignId); return overview() },
+        'pause-all': body => {
+          if (body.confirmed !== 'yes') throw inputError('Подтвердите паузу очереди.')
+          workspace().stopAll(body.campaignIds, body.assignments, { pauseOnly: true })
+          return { ok: true }
+        },
         'stop-all': body => {
           if (body.confirmed !== 'yes') throw inputError('Подтвердите остановку очереди.')
           workspace().stopAll(body.campaignIds, body.assignments)
@@ -302,8 +364,58 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
           if (body.batch !== null && !(await readCatalog()).some(item => item.number === body.batch)) {
             throw inputError('Пачка отсутствует в проверенной таблице.')
           }
+          if (body.batch !== null && !session.isReady()) throw inputError('Подключите аккаунт перед назначением.')
           const assignments = workspace().assign(name,body.batch,body.previous,body.previousOwner)
           return { ok:true, assignments }
+        },
+        'prepare-refill': async body => {
+          const work = workspace()
+          const account = body.account
+          const accounts = work.refillAccounts(account)
+          if (!accounts.length) throw inputError(account === undefined ? 'Сначала подключите @skolkovo_tmd.' : 'Аккаунт недоступен, занят или требует проверки Telegram.')
+          const status = work.summary()
+          const reserved = new Set([...status.reservedBatches, ...status.assignments.map(row => row.batch)])
+          if (reserved.has(body.batch)) throw inputError('Начальная пачка занята. Выберите свободную пачку.')
+          const batches = (await readCatalog()).filter(b => !b.name && b.number >= body.batch && !reserved.has(b.number))
+          if (!Number.isSafeInteger(body.batch) || body.batch < 35 || !batches.some(b => b.number === body.batch)) {
+            throw inputError('Начальная пачка отсутствует в каталоге.')
+          }
+          draft = { id: randomUUID(), account, accounts, batch: body.batch, expires: Date.now() + 120000 }
+          return { id: draft.id, accounts, batch: draft.batch, batches: batches.length, seconds: 3, shortcut: 'Первое самое' }
+        },
+        'refill-template': body => {
+          const plan = currentDraft(body.id)
+          if (plan.reply || plan.issue) return { ok: false }
+          if (body.shortcut !== 'Первое самое' || typeof body.text !== 'string') {
+            plan.issue = 'Не удалось загрузить единственный быстрый ответ «Первое самое». Проверьте название и вложения.'
+            return { ok: false }
+          }
+          const { files, mode, text } = body
+          try {
+            validateAttachmentDraft(files, mode, text)
+            if (!files.length && !readDraft(text).text.trim()) throw inputError('Быстрый ответ пуст.')
+            plan.reply = { files, mode, text }
+          } catch (error) { plan.issue = publicTelegramError(error) }
+          return { ok: Boolean(plan.reply) }
+        },
+        'start-refill': async body => {
+          const plan = currentDraft(body.id)
+          if (!plan.reply || body.confirmed !== 'yes' || body.batch !== plan.batch ||
+              body.seconds !== 3 || body.shortcut !== 'Первое самое' ||
+              JSON.stringify(body.accounts) !== JSON.stringify(plan.accounts)) throw inputError('Проверьте получателей и подтвердите добор.')
+          draft = undefined
+          const work = workspace()
+          const catalog = await readCatalog()
+          const { files, mode, text } = plan.reply
+          const upload = files.length ? await saveAttachments(dir, files) : undefined
+          try {
+            const runId = work.startRefill(plan.accounts, catalog, plan.batch, text, upload ? { files: upload.files, mode } : null,
+              { account: plan.account, notifySelf: !simulation && body.notifySelf === true, knownWarning: body.knownWarning })
+            return { ok: true, runId }
+          } catch (error) {
+            if (upload) await upload.discard()
+            throw error
+          }
         },
         'start-assigned': async body => {
           if (body.confirmed !== 'yes') throw inputError('Подтвердите отправку.')
@@ -368,6 +480,9 @@ export function telegramTestPlugin(env, createSession = createTestSession, qa) {
 
     return async function shutdown() {
       stopping = true
+      clearTimeout(identityTimer)
+      for (const stream of identityStreams) stream.end()
+      identityStreams.clear()
       clearInterval(timer)
       if (jobs) jobs.stopDistribution(jobs.summary().distribution?.id)
       try {

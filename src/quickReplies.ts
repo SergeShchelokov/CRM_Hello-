@@ -60,6 +60,13 @@ function loadQuickReplies() {
   return transact<QuickReply[] | undefined>('readonly', store => store.get('all'))
 }
 
+export async function loadFirstReply() {
+  const replies = await loadQuickReplies() ?? []
+  const matches = replies.filter(reply => quickReplyName(reply.shortcut).toLowerCase() === 'первое самое')
+  if (matches.length !== 1 || attachmentError(matches[0].images, true)) throw new Error('Проверьте быстрый ответ «Первое самое».')
+  return matches[0]
+}
+
 function saveQuickReplies(replies: QuickReply[]) {
   return transact('readwrite', store => store.put(replies, 'all'))
 }

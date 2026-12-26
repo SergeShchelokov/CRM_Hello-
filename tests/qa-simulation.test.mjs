@@ -85,3 +85,25 @@ test('QA HTTP uses public card data and never constructs a live Telegram session
     assert.deepEqual(workspace.jobs,[])
   } finally { await plugin.closePreviewServer(); await rm(dir,{recursive:true,force:true}) }
 })
+
+test('QA keeps sections and their photos in one simulated chat message', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'crm-qa-reply-'))
+  const sim = openSimulation(dir, cards)
+  try {
+    const chat = sim.session(cards[0], () => [{chatId: 123}], () => new Map(), () => {})
+    const draft = { confirmed: 'yes', chatId: 123, attachmentMode: 'interactive', text: 'Intro\n\nQuestion\nAnswer' }
+    const photo = { name: 'one.png', data: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' }
+    await chat.send({ ...draft, files: [photo, { ...photo, name: 'two.png' }] })
+    await chat.send({ ...draft, files: [] })
+    const { messages } = chat.snapshot().dialogs[0]
+    assert.equal(messages.length, 2)
+    assert.equal(messages[0].sections[1].title, 'Question')
+    assert.equal(messages[1].sections[1].text, 'Answer')
+    assert.equal(messages[0].photos.length, 2)
+    assert.equal(chat.media(123, messages[0].id, 2).media.name, 'two.png')
+    assert.equal(chat.media(123, messages[1].id, 1), undefined)
+  } finally {
+    sim.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

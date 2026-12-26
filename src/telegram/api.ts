@@ -1,3 +1,5 @@
+import { ref } from 'vue'
+
 export interface TelegramMedia {
   id: number
   view: 'image' | 'audio' | 'video' | 'file' | 'sticker'
@@ -7,6 +9,9 @@ export interface TelegramMedia {
 }
 
 export interface TelegramTestMessage {
+  sender?: string
+  sections?: { title: string; text: string }[]
+  photos?: TelegramMedia[]
   links?: import('./text-links.mjs').TextLink[]
   emojis?: import('./text-links.mjs').InlineEmoji[]
   albumId?: string
@@ -42,7 +47,7 @@ export const replyLabels = {
 export type ReplyCategory = keyof typeof replyLabels
 export type ChatStatus = ReplyCategory | 'new'
 export type ChatRemovalScope = 'crm' | 'self' | 'all'
-export type AttachmentMode = 'grouped' | 'separate'
+export type AttachmentMode = 'grouped' | 'separate' | 'interactive'
 
 export class PartialAttachmentError extends Error {
   constructor(message: string, readonly sentAttachmentIndexes: number[]) {
@@ -57,6 +62,7 @@ export type LocalBatchCopy = ReturnType<typeof import('./text-links.mjs').readDr
 }
 
 export interface TelegramStageFolder {
+  slot: string
   id: number | null
   ids?: number[]
   label: string
@@ -64,9 +70,13 @@ export interface TelegramStageFolder {
 }
 
 export interface TelegramChat {
+  historyDeferred?: boolean
+  group?: boolean
+  followUp?: import('./chat-timing').FollowUp
+  isContact?: boolean
   folderIds?: number[]
   batchCopies?: LocalBatchCopy[]
-  classification?: { firstId?: number | null; manual: ChatStatus | null; automatic: ChatStatus | null }
+  classification?: { previousContact?: boolean; firstId?: number | null; manual: ChatStatus | null; automatic: ChatStatus | null }
   archived: boolean
   pinOrder?: string | null
   pinsRevision?: number
@@ -84,7 +94,7 @@ export interface TelegramChat {
 }
 
 export type TelegramContact = { id: number; name: string; username: string }
-export type TelegramOperatorProfile = { id: number; name: string; avatarId: number; status: { _: string; expires?: number; was_online?: number } }
+export type TelegramOperatorProfile = { id: number; premium?: boolean; name: string; avatarId: number; status: { _: string; expires?: number; was_online?: number } }
 
 export function telegramAvatarUrl(account: string | undefined, id: string | number, fileId: number) {
   return '/api/telegram-test/media/' + id + '/avatar/' + fileId + (account ? '?account=' + encodeURIComponent(account) : '')
@@ -99,6 +109,7 @@ export function telegramInitials(name: string) {
 }
 
 export interface TelegramTestState {
+  historyGroup?: TelegramChat
   stageFolders?: TelegramStageFolder[]
   skippedFolderRecipient?: boolean
   self?: TelegramOperatorProfile
@@ -115,11 +126,40 @@ export interface TelegramTestState {
 
 type Action = 'connect' | 'password' | 'change-account' | 'send' | 'view' | 'mark-unread' | 'archive' | 'delete-chat' | 'delete-message' | 'edit-message' | 'pin-message' | 'forward-message' | 'chat-status'
 
-export async function telegramTestRequest(action?: Action, body: Record<string, unknown> = {}, account = ''): Promise<TelegramTestState> {
+export const sendIntervalSeconds = ref(0)
+const lastChatSend = new Map<string, number>()
+
+function waitForInterval(ms: number, signal?: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(finish, ms)
+    function finish() {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', finish)
+      resolve()
+    }
+    signal?.addEventListener('abort', finish, { once: true })
+  })
+}
+
+export async function telegramTestRequest(action?: Action, body: Record<string, unknown> = {}, account = '', signal?: AbortSignal): Promise<TelegramTestState> {
+  const chatSend = action === 'send' && account !== ''
+  if (chatSend) {
+    signal?.throwIfAborted()
+    const last = lastChatSend.get(account)
+    if (last !== undefined) {
+      const remaining = last + sendIntervalSeconds.value * 1000 - performance.now()
+      if (remaining > 0) await waitForInterval(Math.ceil(remaining), signal)
+    }
+    // Stop only pending sends. An in-flight request still needs its confirmation.
+    signal?.throwIfAborted()
+  }
   const response = await fetch('/api/telegram-test' + (action ? '/' + action : '') + (account ? '?account=' + encodeURIComponent(account) : ''), action
     ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
     : { cache: 'no-store' })
   const result = await response.json()
+  if (chatSend && ((response.ok && !result.skippedFolderRecipient) || result.sentAttachmentIndexes?.length)) {
+    lastChatSend.set(account, performance.now())
+  }
   if (!response.ok) {
     const message = result.error ?? 'Тест Telegram недоступен.'
     if (Array.isArray(result.sentAttachmentIndexes) && result.sentAttachmentIndexes.length) {

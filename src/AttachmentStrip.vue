@@ -62,7 +62,7 @@ function endDrag(event: PointerEvent) {
 </script>
 
 <template>
-  <div v-if="attachmentMode && files.length > 1" class="flex flex-wrap items-center gap-2">
+  <div v-if="attachmentMode && attachmentMode !== 'interactive' && files.length > 1" class="flex flex-wrap items-center gap-2">
     <fieldset class="inline-flex rounded-lg bg-muted p-0.5">
       <legend class="sr-only">Как отправить вложения</legend>
       <label v-for="mode in modes" :key="mode.value" class="relative">

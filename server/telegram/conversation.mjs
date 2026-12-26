@@ -1,8 +1,9 @@
-import { classifyHistory } from './classification.mjs'
+import { classifyHistory, replyContent } from './classification.mjs'
 import { describeContent } from './media.mjs'
 import { createMessageActions } from './message-actions.mjs'
 import { createPinnedHistory } from './pinned-history.mjs'
 import { formatDraft, telegramLinks, telegramEmojis } from '../../src/telegram/text-links.mjs'
+import { expandableCaption, richContent } from './interactive.mjs'
 
 const maxMessages = 30
 
@@ -21,7 +22,7 @@ function personName(user) {
 
 export function operatorProfile(user) {
   const username = user.usernames?.active_usernames?.[0]
-  return { id: user.id, name: personName(user) || (username ? '@' + username : 'Telegram ' + user.id),
+  return { id: user.id, ...(user.is_premium ? { premium: true } : {}), name: personName(user) || (username ? '@' + username : 'Telegram ' + user.id),
     avatarId: user.profile_photo?.small?.id ?? 0, status: user.status ?? { _: 'userStatusEmpty' } }
 }
 
@@ -41,38 +42,47 @@ export function isMissingChat(error) {
   return error?.code === 400 && /^(?:chat(?: info)? not found|user not found|USER_ID_INVALID|PEER_ID_INVALID|CHAT_ID_INVALID|USERNAME_NOT_OCCUPIED|USERNAME_INVALID)$/i.test(error.message)
 }
 
+// Preserve the failing TDLib operation without storing the request payload.
+async function invokeTelegram(client, request) {
+  try { return await client.invoke(request) }
+  catch (error) {
+    error.telegramMethod = request._
+    throw error
+  }
+}
+
 async function savedPrivateChat(client, id, username) {
   const request = { _: 'createPrivateChat', user_id: id, force: false }
-  try { return await client.invoke(request) }
+  try { return await invokeTelegram(client, request) }
   catch (error) { if (!isMissingChat(error)) throw error }
 
   if (!username) {
     try {
-      const user = await client.invoke({ _: 'getUser', user_id: id })
+      const user = await invokeTelegram(client, { _: 'getUser', user_id: id })
       if (user.id === id) username = user.usernames?.active_usernames?.[0]
     } catch (error) { if (!isMissingChat(error)) throw error }
   }
   if (username) {
     try {
-      const chat = await client.invoke({ _: 'searchPublicChat', username })
+      const chat = await invokeTelegram(client, { _: 'searchPublicChat', username })
       if (chat.type?._ === 'chatTypePrivate' && chat.type.user_id === id) return chat
     } catch (error) { if (!isMissingChat(error)) throw error }
   }
   // A known user can have no server-side dialog, e.g. when it was opened without sending.
-  return client.invoke({ ...request, force: true })
+  return invokeTelegram(client, { ...request, force: true })
 }
 
 function messageBody(content) {
-  const { text, label, media, preview, spoiler, captionAbove } = describeContent(content)
+  const { text, label, media, preview, spoiler, captionAbove, sections, photos } = describeContent(content)
   return {
     kind: content._ === 'messagePhoto' ? 'photo' : content._ === 'messageText' ? 'text' : 'other',
     hasCaption: 'caption' in content,
     text, links: telegramLinks(content.text ?? content.caption), emojis: telegramEmojis(content.text ?? content.caption),
-    label, media, preview, spoiler, captionAbove,
+    label, media, preview, spoiler, captionAbove, sections, photos,
   }
 }
 
-function toMessage(message, state) {
+export function toMessage(message, state) {
   const sending = message.sending_state?._
   const reply = message.reply_to
   return {
@@ -169,7 +179,7 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
   const expected = typeof expectedAccount === 'number' ? expectedAccount : normalizeUsername(expectedAccount)
   const recipient = normalizeUsername(recipientUsername)
   if (recipientUsername && !recipient) throw dialogError('Проверьте ник тестового адресата.', 'TEST_CHAT_INVALID')
-  const account = await client.invoke({ _: 'getMe' })
+  const account = await invokeTelegram(client, { _: 'getMe' })
   if (!(typeof expected === 'number' ? account.id === expected : expected && hasUsername(account, expected))) {
     throw dialogError('Войдите в указанный для теста аккаунт Telegram.', 'UNEXPECTED_ACCOUNT')
   }
@@ -179,24 +189,54 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
   const savedMessages = savedUserId === account.id || (!savedUserId && !contact && (!recipient || hasUsername(account, recipient)))
   let chat
   if (savedUserId) chat = await savedPrivateChat(client, savedUserId, recipient)
-  else if (savedMessages || contact) chat = await client.invoke({ _: 'createPrivateChat', user_id: contact?.id || account.id, force: false })
-  else chat = await client.invoke({ _: 'searchPublicChat', username: recipient })
+  else if (savedMessages || contact) chat = await invokeTelegram(client, { _: 'createPrivateChat', user_id: contact?.id || account.id, force: false })
+  else chat = await invokeTelegram(client, { _: 'searchPublicChat', username: recipient })
   if (chat.type._ !== 'chatTypePrivate' || (contact && chat.type.user_id !== contact.id) || (savedUserId && chat.type.user_id !== savedUserId)) {
     throw dialogError('Для теста нужен личный диалог Telegram.', 'TEST_CHAT_INVALID')
   }
   let person = contact ?? account
   if (!savedMessages && !contact) {
-    const user = await client.invoke({ _: 'getUser', user_id: chat.type.user_id })
+    const user = await invokeTelegram(client, { _: 'getUser', user_id: chat.type.user_id })
     person = user
     if (user.type._ !== 'userTypeRegular' || (!savedUserId && !hasUsername(user, recipient))) {
       throw dialogError('Тестовый адресат должен быть личным аккаунтом с указанным ником.', 'TEST_CHAT_INVALID')
     }
   }
 
+  return createDialog(client, chat, person, typeof expected === 'number' ? operatorIdentity(account).label : '@' + expected, savedMessages)
+}
+
+export async function prepareFirstContact(client, sender, peer, savedId) {
+  const username = normalizeUsername(peer)
+  if (!username || sender.usernames.includes(username)) throw dialogError('Проверьте ник адресата.', 'TEST_CHAT_INVALID')
+
+  // TDLib sends updateUser before returning a newly discovered user ID.
+  let person
+  function onUser(update) {
+    if (update._ === 'updateUser' && (update.user.id === person?.id || hasUsername(update.user, username))) person = update.user
+  }
+  client.on('update', onUser)
+  let chat
+  try { chat = await invokeTelegram(client, { _: 'searchPublicChat', username }) }
+  finally { client.off('update', onUser) }
+
+  if (chat.type?._ !== 'chatTypePrivate' || !Number.isSafeInteger(chat.id) || chat.id <= 0 ||
+      chat.id !== chat.type.user_id || chat.id === sender.id || (savedId && chat.id !== savedId)) {
+    throw dialogError('Не найден нужный личный диалог.', 'TEST_CHAT_INVALID')
+  }
+  // A previously known user may have no new update. getUser is offline for user accounts.
+  if (person?.id !== chat.id) person = await invokeTelegram(client, { _: 'getUser', user_id: chat.id })
+  if (person.id !== chat.id || person.type?._ !== 'userTypeRegular' || !hasUsername(person, username)) {
+    throw dialogError('Не найден личный аккаунт с указанным ником.', 'TEST_CHAT_INVALID')
+  }
+  return createDialog(client, chat, person, sender.label, false)
+}
+
+function createDialog(client, chat, person, account, savedMessages) {
   let usernames = person.usernames?.active_usernames ?? []
-  const username = usernames[0] || ''
-  const title = personName(person) || chat.title
-  const addressedAs = savedUserId ? username : recipient || username
+  let profileName = personName(person)
+  let title = chat.title || profileName
+  let isContact = Boolean(person.is_contact)
   const connectedAt = Math.floor(Date.now() / 1000)
   const messages = new Map()
   const pins = createPinnedHistory(client, chat.id, toMessage)
@@ -224,12 +264,40 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
   let loadingHistory = false
   let withHistory = false
   const removedDuringLoad = new Set()
+  const followUpSince = savedMessages ? undefined : connectedAt - 7 * 86400
+  let replyId = 0
+  const unanswered = new Map()
+
+  function trackContact(message) {
+    if (!followUpSince || !message || message.chat_id !== chat.id || message.id <= replyId
+      || !(message.date >= followUpSince) || message.sending_state || message.scheduling_state
+      || !replyContent.test(message.content?._)) return
+    if (message.is_outgoing) {
+      unanswered.set(message.id, message.date)
+      return
+    }
+    // History is newest first and live updates can interleave with it, even in the same second.
+    replyId = message.id
+    for (const id of unanswered.keys()) if (id <= replyId) unanswered.delete(id)
+  }
+
+  function followUp() {
+    if (loadingHistory) return
+    if (!unanswered.size) return replyId ? 'closed' : undefined
+    let first = Infinity, last = 0
+    for (const date of unanswered.values()) {
+      first = Math.min(first, date)
+      last = Math.max(last, date)
+    }
+    return replyId ? { first, last, replyId } : { first, last }
+  }
 
   function noteLatest(message) {
     if (message && !message.sending_state) latestConfirmedId = Math.max(latestConfirmedId, message.id)
   }
   function remember(message, state) {
     if (message.chat_id !== chat.id || (!withHistory && message.date < connectedAt)) return
+    if (state !== 'failed') trackContact(message)
     noteLatest(message)
     if (!message.sending_state && message.content?._ !== 'messageChatDeleteHistory') {
       earliestMessageId = Math.min(earliestMessageId, message.id)
@@ -257,7 +325,7 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
     ? { ...message, state: 'read' } : message
 
   async function send(content, replyToId) {
-    const message = await client.invoke({ _: 'sendMessage', chat_id: chat.id, input_message_content: content, ...await actions.replyFields(replyToId) })
+    const message = await invokeTelegram(client, { _: 'sendMessage', chat_id: chat.id, input_message_content: content, ...await actions.replyFields(replyToId) })
     remember(message)
     return message.id
   }
@@ -300,7 +368,7 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
       return downloadCurrentFile(client, () => {
         if (messageId === 'avatar') return avatarFile(avatarId, fileId)
         const message = findMessage(messageId)
-        return [message?.media, message?.preview].find(item => item?.id === fileId)
+        return [message?.media, message?.preview, ...(message?.photos ?? [])].find(item => item?.id === fileId)
       })
     },
     async loadHistory() {
@@ -308,12 +376,12 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
       loadingHistory = true
       let cursor = 0
       try {
-        await client.invoke({ _: 'openChat', chat_id: chat.id })
+        await invokeTelegram(client, { _: 'openChat', chat_id: chat.id })
         const listRevision = archiveRevision
         const pinRevision = positionRevision
         const revision = inboxRevision
         const markRevision = unreadMarkRevision
-        const currentChat = await client.invoke({ _: 'getChat', chat_id: chat.id })
+        const currentChat = await invokeTelegram(client, { _: 'getChat', chat_id: chat.id })
         noteLatest(currentChat.last_message)
         if (pinRevision === positionRevision && currentChat.positions) positions = currentChat.positions
         if (listRevision === archiveRevision && currentChat.chat_lists) archived = currentChat.chat_lists.some(list => list._ === 'chatListArchive')
@@ -324,17 +392,24 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
         }
         lastReadOutbox = Math.max(lastReadOutbox, currentChat.last_read_outbox_message_id ?? 0)
         let boundaryAlbum
-        while (messages.size < maxMessages || boundaryAlbum) {
-          const page = await client.invoke({ _: 'getChatHistory', chat_id: chat.id, from_message_id: cursor,
-            offset: 0, limit: boundaryAlbum ? 10 : maxMessages, only_local: false })
+        let scanEarlier = !!followUpSince
+        while (messages.size < maxMessages || boundaryAlbum || scanEarlier) {
+          // A long outgoing series can start before the visible 30 messages. Retain only its timestamps.
+          const timingOnly = messages.size >= maxMessages && !boundaryAlbum
+          const page = await invokeTelegram(client, { _: 'getChatHistory', chat_id: chat.id, from_message_id: cursor,
+            offset: 0, limit: timingOnly ? 100 : boundaryAlbum ? 10 : maxMessages, only_local: false })
           for (const item of page.messages) {
-            if (boundaryAlbum && String(item.media_album_id) !== boundaryAlbum) break
-            if (!messages.has(item.id) && !removedDuringLoad.has(item.id)) remember(item)
+            if (removedDuringLoad.has(item.id)) continue
+            if (timingOnly || (boundaryAlbum && String(item.media_album_id) !== boundaryAlbum)) {
+              if (!scanEarlier || item.date < followUpSince) break
+              trackContact(item)
+            } else if (!messages.has(item.id)) remember(item)
           }
-          const oldest = page.messages.at(-1)?.id
-          if (!oldest || oldest === cursor) break
-          cursor = oldest
-          boundaryAlbum = messages.size >= maxMessages && messages.size < maxMessages + 9 ? messages.get(oldest)?.albumId : undefined
+          const oldest = page.messages.at(-1)
+          if (!oldest?.id || (cursor && oldest.id >= cursor)) break
+          cursor = oldest.id
+          scanEarlier = scanEarlier && cursor > replyId && oldest.date >= followUpSince
+          boundaryAlbum = messages.size >= maxMessages && messages.size < maxMessages + 9 ? messages.get(cursor)?.albumId : undefined
         }
       } finally {
         loadingHistory = false
@@ -343,19 +418,33 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
     },
     snapshot: () => ({
       id: String(chat.id),
-      account: typeof expected === 'number' ? operatorIdentity(account).label : '@' + expected,
+      followUp: followUp(),
+      account,
       lastReadInbox, unreadCount, markedAsUnread, avatarId, archived,
       pinOrder: pinnedOrder(),
       pinsRevision: pins.revision,
-      title, username,
-      recipient: contactName || (savedMessages ? 'Избранное' : addressedAs ? '@' + addressedAs : title),
+      title, username: usernames[0] || '', isContact: !savedMessages && isContact,
+      recipient: savedMessages ? 'Избранное' : title || (usernames[0] ? '@' + usernames[0] : 'Telegram ' + chat.id),
       messages: [...messages.values()].map(withReceipt).sort((a, b) => a.date - b.date || a.id - b.id),
     }),
     update(update) {
-      if (update._ === 'updateChatLastMessage' && update.chat_id === chat.id) noteLatest(update.last_message)
+      if (update._ === 'updateChatLastMessage' && update.chat_id === chat.id) {
+        noteLatest(update.last_message)
+        trackContact(update.last_message)
+      }
       switch (update._) {
         case 'updateUser':
-          if (update.user.id === chat.type.user_id) usernames = update.user.usernames?.active_usernames ?? []
+          if (update.user.id === chat.type.user_id) {
+            const nextName = personName(update.user)
+            // A handle or photo update can carry an unchanged profile name after a chat rename.
+            if (nextName !== profileName) title = nextName
+            profileName = nextName
+            usernames = update.user.usernames?.active_usernames ?? []
+            isContact = Boolean(update.user.is_contact)
+          }
+          break
+        case 'updateChatTitle':
+          if (update.chat_id === chat.id) title = update.title
           break
         case 'updateChatPosition':
           if (update.chat_id === chat.id && ['chatListMain', 'chatListArchive'].includes(update.position.list._)) {
@@ -433,8 +522,13 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
           break
       }
     },
-    async sendAttachments(files, caption, replyToId) {
-      const formatted = formatDraft(caption)
+    async sendInteractive(files, text, replyToId, premium) {
+      if (premium) return [await send(richContent(text, files), replyToId)]
+      const formatted = expandableCaption(text)
+      if (files.length) return this.sendAttachments(files, text, replyToId, formatted)
+      return [await send({ _: 'inputMessageText', text: formatted }, replyToId)]
+    },
+    async sendAttachments(files, caption, replyToId, formatted = formatDraft(caption)) {
       if (formatted.text.length > 1024 || !files.length || files.length > 10) throw dialogError('Проверьте вложения и длину подписи.', 'TEST_INPUT')
       const contents = files.map(({ path, photo }, i) => {
         const file = { _: 'inputFileLocal', path }
@@ -444,7 +538,7 @@ export async function openTestDialog(client, expectedAccount, recipientUsername 
         return { ...body, caption: i === 0 ? formatted : formatDraft('') }
       })
       if (contents.length === 1) return [await send(contents[0], replyToId)]
-      const album = await client.invoke({ _: 'sendMessageAlbum', chat_id: chat.id, input_message_contents: contents, ...await actions.replyFields(replyToId) })
+      const album = await invokeTelegram(client, { _: 'sendMessageAlbum', chat_id: chat.id, input_message_contents: contents, ...await actions.replyFields(replyToId) })
       for (const item of album.messages) remember(item)
       return album.messages.map(item => item.id)
     },

@@ -36,6 +36,36 @@ for (const [configure, stop] of [['configureServer', 'closeServer'], ['configure
   })
 }
 
+test('identity stream notifies local clients for the originating accounts and closes on shutdown', async t => {
+  const stores = new Map()
+  const plugin = telegramTestPlugin({}, (config, saved, statuses, sent, identity, driver, store) => {
+    stores.set(config.account, store)
+    return { snapshot: () => ({}), close() {} }
+  })
+  let handle
+  plugin.configurePreviewServer({ middlewares: { use(fn) { handle = fn } } })
+  t.after(() => plugin.closePreviewServer())
+  const get = (path, res, extra = {}) => handle({ method: 'GET', url: '/api/telegram-test' + path,
+    headers: { host: 'localhost:5186', ...extra } }, res)
+  function response() {
+    const res = new EventEmitter()
+    return Object.assign(res, { setHeader() {}, writeHead() {}, flushHeaders() {}, end() { res.emit('close') },
+      write(line) { res.emit('line', line); return true } })
+  }
+  const denied = response()
+  await get('/identity-events', denied, { origin: 'https://example.org' })
+  assert.equal(denied.statusCode, 403)
+  const stream = response()
+  await get('/identity-events', stream)
+  await get('?account=first', response())
+  await get('?account=second', response())
+  const event = new Promise(resolve => stream.once('line', line => resolve(JSON.parse(line.slice(6)))))
+  stores.get('first').identityChanged()
+  stores.get('first').identityChanged()
+  stores.get('second').identityChanged()
+  assert.deepEqual(await event, ['first', 'second'])
+})
+
 test('shutdown during startup waits for the newly created Telegram client to close', async () => {
   const client = fakeDriver()
   let open, saved

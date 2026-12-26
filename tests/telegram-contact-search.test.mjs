@@ -52,6 +52,174 @@ async function connect(saved = () => [], dialogStore, options = {}, wrapInvoke, 
   return {client,me,calls,session}
 }
 
+
+test('only the verified owner sees the configured Telegram group, outside contacts and campaigns', async t => {
+  const id = -1000000000037
+  const historyGroup = '101,' + id + ',2026-06-16T00:00:00+05:00'
+  const since = Date.parse('2026-06-16T00:00:00+05:00') / 1000
+  const message = (i, date) => ({ chat_id: id, id: i, date, sender_id: { user_id: 201 },
+    content: { _: 'messageText', text: { text: String(i) } } })
+  const wrap = invoke => async req => {
+    if (req._ === 'createSupergroupChat') {
+      assert.equal(req.supergroup_id, 37)
+      assert.equal(req.force, false)
+      return { id, title: 'Группа', type: { _: 'chatTypeSupergroup', is_channel: false }, last_message: message(3, since + 2) }
+    }
+    if (req._ === 'getChatHistory') {
+      assert.equal(req.chat_id, id)
+      return { messages: req.from_message_id ? [message(2, since), message(1, since - 1)] : [message(3, since + 2)] }
+    }
+    return invoke(req)
+  }
+  const { client, session, calls } = await connect(undefined, undefined, { historyGroup }, wrap)
+  t.after(() => session.close())
+  assert.equal(session.snapshot().historyGroup.title, 'Группа')
+  assert.equal(session.connectedDialogs().length, 0)
+  assert.deepEqual(session.snapshot().dialogs, [])
+  const chatId = String(id)
+  const first = await session.groupHistory(chatId)
+  assert.equal(first.more, true)
+  assert.equal(first.messages[0].sender, 'Аня')
+  const last = await session.groupHistory(chatId, 3)
+  assert.equal(last.more, false)
+  assert.deepEqual(last.messages.map(m => m.id), [2])
+  client.emit('update', { _: 'updateNewMessage', message: message(4, since + 3) })
+  client.emit('update', { _: 'updateDeleteMessages', is_permanent: true, chat_id: id, message_ids: [3] })
+  assert.deepEqual((await session.groupHistory(chatId)).messages.map(m => m.id), [2, 4])
+  await assert.rejects(session.groupHistory('-2'))
+  await assert.rejects(session.send({ chatId, text: 'test', confirmed: 'yes' }))
+  await assert.rejects(session.send({ group: true, chatId, text: 'test', confirmed: 'yes', folderIds: [1] }))
+  assert(!calls.some(req => req._ === 'sendMessage'))
+  const other = await connect(undefined, undefined, { historyGroup: historyGroup.replace('101,', '103,') }, wrap)
+  t.after(() => other.session.close())
+  assert.equal(other.session.snapshot().historyGroup, undefined)
+  await assert.rejects(other.session.groupHistory(chatId))
+})
+
+test('hiding a selected group affects only its CRM account and persists across reconnects', async t => {
+  const id = -1000000000037
+  const account = 'izumrudov'
+  const jobs = openJobs(':memory:', account, () => {})
+  t.after(() => jobs.close())
+  const store = {
+    removedIds: () => jobs.removedDialogIds(account),
+    forget: chatId => jobs.forgetDialog(account, chatId),
+  }
+  const open = () => connect(undefined, store, { account, historyGroup: '101,' + id + ',2026-06-16' },
+    invoke => req => req._ === 'createSupergroupChat'
+      ? { id, title: 'Группа', type: { _: 'chatTypeSupergroup', is_channel: false } }
+      : invoke(req))
+  const { session, calls, client } = await open()
+  t.after(() => session.close())
+  const hide = { chatId: String(id), selection: true, scope: 'crm', confirmed: 'yes' }
+  assert.equal(session.snapshot().historyGroup.id, hide.chatId)
+  const before = calls.length
+  for (const change of [{ confirmed: false }, { scope: 'self' }, { scope: 'all' }, { chatId: '-123' }]) {
+    await assert.rejects(session.deleteChat({ ...hide, ...change }))
+  }
+  assert.equal(jobs.removedDialogIds(account).size, 0)
+  await session.deleteChat(hide)
+  assert.equal(session.snapshot().historyGroup, undefined)
+  await assert.rejects(session.groupHistory(hide.chatId))
+  client.emit('update', { _: 'updateChatLastMessage', chat_id: id, last_message: { id: 42 },
+    positions: [{ list: { _: 'chatListMain' }, order: '42' }] })
+  assert.equal(calls.length, before)
+  assert.deepEqual([...jobs.removedDialogIds(account)], [id])
+  assert.equal(jobs.removedDialogIds('other').size, 0)
+  await session.close()
+  const again = await open()
+  t.after(() => again.session.close())
+  assert.equal(again.session.snapshot().historyGroup, undefined)
+  assert(!again.calls.some(req => req._ === 'createSupergroupChat'))
+})
+
+test('each account tracks its own confirmed contacts from the last week, including a long outgoing series', async t => {
+  const now = Math.floor(Date.now() / 1000)
+  const first = now - 4 * 86400
+  const msg = (id, date, outgoing = true) => ({ id, chat_id: 201, date, is_outgoing: outgoing,
+    sender_id: { _: 'messageSenderUser', user_id: outgoing ? 101 : 201 }, content: { _: 'messageText', text: { text: 'test' } } })
+  const history = Array.from({ length: 36 }, (_, index) => msg(36 - index, first + 35 - index))
+  const open = async (name, items) => {
+    const result = await connect(() => [{ chatId: 201, direct: true }], {}, { account: name }, invoke => async req => {
+      if (req._ === 'getChatHistory') return { messages: items.filter(m => !req.from_message_id || m.id <= req.from_message_id).slice(0, req.limit) }
+      return invoke(req)
+    })
+    t.after(() => result.session.close())
+    return result
+  }
+  const { session, client, calls } = await open('izumrudov', history)
+  const contact = () => session.snapshot().dialogs[0].followUp
+  assert.equal(session.snapshot().dialogs[0].messages.length, 30)
+  assert.deepEqual(contact(), { first, last: first + 35 })
+  const emit = message => client.emit('update', { _: 'updateNewMessage', message })
+  client.emit('update', { _: 'updateChatReadOutbox', chat_id: 201, last_read_outbox_message_id: 36 })
+  emit({ ...msg(37, now, false), content: { _: 'messagePinMessage' } })
+  emit({ ...msg(38, now), sending_state: { _: 'messageSendingStateFailed' } })
+  emit({ ...msg(39, now), sending_state: { _: 'messageSendingStatePending' } })
+  assert.deepEqual(contact(), { first, last: first + 35 })
+  client.emit('update', { _: 'updateMessageSendSucceeded', old_message_id: 39, message: msg(40, now) })
+  assert.deepEqual(contact(), { first, last: now })
+  emit({ ...msg(41, now, false), content: { _: 'messageSticker', sticker: {} } })
+  assert.equal(contact(), 'closed')
+  emit(msg(42, now))
+  assert.deepEqual(contact(), { first: now, last: now, replyId: 41 })
+  emit(msg(40, now, false))
+  assert.deepEqual(contact(), { first: now, last: now, replyId: 41 })
+  emit(msg(43, now, false))
+  assert.equal(contact(), 'closed')
+  assert.ok(calls.every(r => !['sendMessage', 'viewMessages'].includes(r._)))
+  const other = await open('operator', history)
+  assert.deepEqual(other.session.snapshot().dialogs[0].followUp, { first, last: first + 35 })
+  assert.equal(contact(), 'closed')
+  const old = await open('izumrudov', [msg(1, now - 8 * 86400)])
+  assert.equal(old.session.snapshot().dialogs[0].followUp, undefined)
+  // Telegram history arrives newest first. The reply just outside the list starts a new cycle.
+  const restarted = await open('operator', [...history, msg(0, first - 50, false), msg(-1, first - 100)]
+    .map(m => ({ ...m, id: m.id + 10 })))
+  assert.deepEqual(restarted.session.snapshot().dialogs[0].followUp, { first, last: first + 35, replyId: 10 })
+  const example = await open('operator', [msg(4, first + 12), msg(3, first), msg(2, first - 2 * 86400, false), msg(1, first - 2 * 86400 - 300)])
+  assert.deepEqual(example.session.snapshot().dialogs[0].followUp, { first, last: first + 12, replyId: 2 })
+})
+
+test('Telegram contact changes update the existing dialog name, handle and contact flag', async t => {
+  const { session, client, calls } = await connect(() => [{ chatId: 203, direct: true }])
+  t.after(() => session.close())
+  const peer = () => session.snapshot().dialogs.find(chat => chat.id === '203')
+  assert.equal(peer().isContact, false)
+  const before = calls.length
+  const update = user => client.emit('update', { _: 'updateUser', user })
+  update({ ...person(203, 'Павел', 'new_handle'), last_name: 'Казань' })
+  assert.deepEqual([peer().title, peer().recipient, peer().username, peer().isContact],
+    ['Павел Казань', 'Павел Казань', 'new_handle', true])
+  client.emit('update', { _: 'updateChatTitle', chat_id: 203, title: 'Паша' })
+  client.emit('update', { _: 'updateChatTitle', chat_id: 201, title: 'Другой контакт' })
+  update(person(201, 'Чужое имя', 'anna'))
+  assert.equal(peer().recipient, 'Паша')
+  update(person(203, 'Павел', '', false))
+  assert.deepEqual([peer().recipient, peer().username, peer().isContact], ['Павел', '', false])
+  assert.equal(calls.length, before)
+})
+
+test('separate Telegram accounts keep independent names for the same peer and notify on renames', async t => {
+  const changes = []
+  const saved = () => [{ chatId: 203, direct: true }]
+  const a = await connect(saved, { identityChanged: () => changes.push('a') })
+  const b = await connect(saved, { identityChanged: () => changes.push('b') }, { account: 'second', accountId: 990 },
+    invoke => req => req._ === 'getMe' ? person(990, 'Второй', 'second') : invoke(req))
+  t.after(async () => { await Promise.all([a.session.close(), b.session.close()]) })
+  const title = account => account.session.snapshot().dialogs.find(chat => chat.id === '203').recipient
+  a.client.emit('update', { _: 'updateUser', user: person(203, 'Новое публичное имя', '', false) })
+  b.client.emit('update', { _: 'updateUser', user: person(203, 'Мой контакт', 'pavel') })
+  b.client.emit('update', { _: 'updateChatTitle', chat_id: 203, title: 'Паша из Казани' })
+  b.client.emit('update', { _: 'updateUser', user: { ...person(203, 'Мой контакт', 'new_handle'), profile_photo: null } })
+  assert.equal(title(a), 'Новое публичное имя')
+  assert.equal(title(b), 'Паша из Казани')
+  a.client.emit('update', { _: 'updateUser', user: person(101, 'Новое имя оператора', 'renamed') })
+  assert.equal(a.session.ownProfile().name, 'Новое имя оператора')
+  assert.equal(b.session.ownProfile().name, 'Второй')
+  assert.ok(changes.includes('a') && changes.includes('b'))
+})
+
 test('sender badges follow Telegram send failures and trusted service updates for that account only', async t => {
   let time = 50_000
   const db = openJobs(':memory:', 'operator', () => assert.fail('no live transport'), () => time)
@@ -262,10 +430,25 @@ test('an authorized restart restores a cold direct chat by its verified identity
     const state = session.snapshot()
     assert.equal(state.phase, 'ready')
     assert.equal(state.error, '')
-    assert.deepEqual(state.dialogs.map(item => [item.id, item.recipient]), [['203','@pavel']])
+    assert.deepEqual(state.dialogs.map(item => [item.id, item.recipient]), [['203','Павел']])
     assert.ok(requests.includes('searchPublicChat'))
     assert.ok(!requests.some(method => ['requestQrCodeAuthentication','logOut','sendMessage','viewMessages'].includes(method)))
   } finally { await session?.close(); await db.close() }
+})
+
+test('an unavailable saved campaign recipient does not block other chats on reconnect', async t => {
+  const saved = () => [
+    { chatId: 201, profile: { telegram: '@anna' } },
+    { chatId: 204, profile: { telegram: '@not_a_person' } },
+    { chatId: 203, profile: { telegram: '@pavel' } },
+  ]
+  const { session, calls } = await connect(saved)
+  t.after(() => session.close())
+  const state = session.snapshot()
+  assert.equal(state.phase, 'ready')
+  assert.match(state.error, /диалоги или сообщения/)
+  assert.deepEqual(state.dialogs.map(row => row.id), ['201', '203'])
+  assert.ok(!calls.some(req => ['sendMessage', 'viewMessages', 'deleteChatHistory', 'logOut'].includes(req._)))
 })
 
 test('a reassigned handle or missing history does not replace the peer or invalidate a verified login', async () => {
@@ -291,6 +474,90 @@ test('a reassigned handle or missing history does not replace the peer or invali
     assert.deepEqual(state.dialogs.map(row => row.id), ['202'])
     assert.deepEqual(history, [202])
   } finally { await session.close() }
+})
+
+test('inbox restores histories serially, keeps live updates and resumes from the limited chat', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const history = []
+  const message = (chat_id, id) => ({ id, chat_id, date: Math.floor(Date.now() / 1000),
+    is_outgoing: false, content: { _: 'messageText', text: { text: String(id) } } })
+  const saved = () => [201, 202, 203].map(chatId => ({ chatId, direct: true }))
+  let inFlight = 0
+  let peak = 0
+  let attempts = 0
+  const { session, client, calls } = await connect(saved, undefined, {}, invoke => async req => {
+    if (req._ !== 'getChatHistory' || req.from_message_id) return invoke(req)
+    history.push(req.chat_id)
+    peak = Math.max(peak, ++inFlight)
+    await Promise.resolve()
+    inFlight--
+    if (req.chat_id === 202) attempts++
+    if (req.chat_id === 202 && attempts === 1) {
+      throw Object.assign(new Error('Too Many Requests: retry after 12'), { code: 429 })
+    }
+    if (req.chat_id === 202 && attempts === 2) throw new Error('FLOOD_WAIT_3')
+    return { messages: [message(req.chat_id, 10)] }
+  })
+  t.after(() => session.close())
+  assert.equal(peak, 1)
+  assert.deepEqual(history, [201, 202])
+  assert.equal(session.snapshot().account, '@operator')
+  assert.match(session.snapshot().error, /автоматически/)
+  assert.deepEqual(session.activeDialog('201').snapshot().messages.map(m => m.id), [10])
+  client.emit('update', { _: 'updateNewMessage', message: message(202, 11) })
+  const tick = async ms => {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  await tick(11999)
+  assert.deepEqual(history, [201, 202])
+  await tick(1)
+  await tick(2999)
+  assert.deepEqual(history, [201, 202, 202])
+  await tick(1)
+  assert.deepEqual(history, [201, 202, 202, 202, 203])
+  assert.deepEqual(session.activeDialog('202').snapshot().messages.map(m => m.id), [10, 11])
+  assert.equal(session.snapshot().error, '')
+  assert.equal(session.isReady(), true)
+  assert.ok(!calls.some(req => ['viewMessages', 'sendMessage', 'logOut'].includes(req._)))
+})
+
+test('a limit while restoring saved chats keeps the verified account and resumes without duplicates', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const opened = []
+  const saved = () => [{ chatId: 201 }, { chatId: 202 }]
+  const { session } = await connect(saved, undefined, {}, invoke => async req => {
+    if (req._ === 'createPrivateChat') {
+      opened.push(req.user_id)
+      if (opened.length === 2) throw Object.assign(new Error('Too Many Requests'), { code: 429 })
+    }
+    return invoke(req)
+  })
+  t.after(() => session.close())
+  assert.deepEqual(session.snapshot().dialogs.map(d => d.id), ['201'])
+  t.mock.timers.tick(59999)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(opened, [201, 202])
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(opened, [201, 202, 202])
+  assert.deepEqual(session.snapshot().dialogs.map(d => d.id), ['201', '202'])
+  assert.equal(session.snapshot().error, '')
+})
+
+test('closing an inbox cancels its pending history retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let attempts = 0
+  const { session } = await connect(() => [{ chatId: 201 }], undefined, {}, invoke => async req => {
+    if (req._ !== 'getChatHistory') return invoke(req)
+    attempts++
+    throw Object.assign(new Error('Too Many Requests'), { code: 429 })
+  })
+  await session.close()
+  t.mock.timers.tick(120000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(attempts, 1)
+  assert.equal(session.loginState().phase, 'idle')
 })
 
 test('a missing configured contact leaves the other inbox chat available on reconnect', async () => {
@@ -487,6 +754,41 @@ test('personal selection hides locally by default and revokes only with explicit
   } finally { await session.close() }
 })
 
+test('bulk CRM removal hides only selected chats for the current operator without calling Telegram', async () => {
+  const name = 'operator'
+  const work = openJobs(':memory:', name, () => {})
+  for (const id of [201, 202, 203]) work.rememberContact(name, id)
+  work.rememberContact('other', 201)
+  const open = () => connect(() => work.savedDialogs(name), {
+    removedIds: () => work.removedDialogIds(name),
+    localRemovalCursors: () => work.localRemovalCursors(name),
+    forget: (id, after) => work.forgetDialog(name, id, after),
+    remember: id => work.rememberContact(name, id),
+  })
+  let account = await open()
+  try {
+    const params = { scope: 'crm', selection: true, confirmed: 'yes' }
+    const before = account.calls.length
+    await assert.rejects(account.session.deleteChat({ ...params, chatId: '201', confirmed: false }))
+    for (const chatId of ['201', '202']) await account.session.deleteChat({ ...params, chatId })
+    assert.equal(account.calls.length, before)
+    assert.deepEqual(account.session.snapshot().dialogs.map(d => d.id), ['203'])
+    assert.deepEqual([...work.localRemovalCursors(name).keys()].sort(), [201, 202])
+    assert.deepEqual(work.savedDialogs('other').map(d => d.chatId), [201])
+    await account.session.close()
+    account = await open()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(account.session.snapshot().dialogs.map(d => d.id), ['203'])
+    account.client.emit('update', { _: 'updateNewMessage', message: {
+      id: 90, chat_id: 201, is_outgoing: false, sender_id: { _: 'messageSenderUser', user_id: 201 },
+      content: { _: 'messageText', text: { text: 'Ответ' } },
+    } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(account.session.snapshot().dialogs.map(d => d.id).sort(), ['201', '203'])
+    assert.deepEqual([...work.removedDialogIds(name)], [202])
+  } finally { await account.session.close(); await work.close() }
+})
+
 test('chat deletion checks current rights and confirmation; a deleted default stays removed on restart', async () => {
   const work = openJobs(':memory:', 'operator', () => {})
   const store = { removedIds: () => work.removedDialogIds('operator'), forget: id => work.forgetDialog('operator', id) }
@@ -617,4 +919,190 @@ test('search is read-only; selecting a private contact opens one writable chat i
     session=(await connect(()=>db.savedDialogs('operator'))).session
     assert.deepEqual(session.snapshot().dialogs.map(d=>[d.id,d.recipient]),[['202','Аня']])
   } finally { await session.close(); await db.close(); rmSync(directory,{recursive:true,force:true}) }
+})
+
+test('channel labels prevent any Telegram lookup in batch opening, assigned sends and refill, including a saved pause', async t => {
+  for (const refill of [false,true]) {
+    const {session,calls}=await connect()
+    const directory=mkdtempSync(join(tmpdir(),'crm-channel-'))
+    const file=join(directory,'queue.sqlite')
+    const open=()=>openJobs(file,'operator',()=>session,()=>5000)
+    let db=open()
+    const sql=new DatabaseSync(file)
+    t.after(async()=>{sql.close();await db.close();await session.close();rmSync(directory,{recursive:true,force:true})})
+    const list={number:82,contacts:[
+      {telegram:'@channel',telegramEvidence:'  кАнАл ',instagram:'@same'},
+      {telegram:'@public',telegramEvidence:'КАНАЛ · закрытый'},
+      {telegram:'@updated',telegramEvidence:'Telegram указан в Instagram'},
+      {telegram:'@pavel',telegramEvidence:'ЛИЧНЫЙ + КАНАЛ',instagram:'@same'},
+    ]}
+    calls.length=0
+    if(refill) {
+      db.startRefill(['operator'],[list],82,'hello',null,{account:'operator'})
+      const id=db.summary().jobs[0].id
+      db.control(82,'pause',undefined,id)
+      await db.close()
+      db=open()
+      await db.tick()
+      assert.equal(db.summary().jobs[0].skipped,0)
+      db.control(82,'resume',undefined,id)
+    } else {
+      db.assign('operator',82,null)
+      assert.deepEqual(await db.openBatchChats('operator',82,[{...list,contacts:list.contacts.slice(0,2)}]),{chatIds:[],unavailable:2})
+      db.startAssigned(db.summary().assignments,[list],'hello','',3)
+    }
+    const refreshed=structuredClone(list)
+    refreshed.contacts[2].telegramEvidence='КАНАЛ'
+    db.rememberBatches([refreshed])
+    for (let i=0;i<3;i++) await db.tick()
+    assert.deepEqual(calls,[])
+    assert.deepEqual(sql.prepare('SELECT reason FROM targets WHERE state=?').all('skipped').map(r=>r.reason),Array(3).fill('Канал по таблице'))
+    assert.equal(sql.prepare('SELECT count(*) AS n FROM telegram_delivery_errors').get().n,0)
+    await db.tick()
+    assert.deepEqual(calls.map(r=>r._),['searchPublicChat','getUser','sendMessage'])
+    assert.equal(db.summary().jobs[0].sent,1)
+  }
+})
+
+test('batch failures keep their exact lookup, send or confirmation error across restart and retry', async t => {
+  let time=10000
+  let method='searchPublicChat'
+  const {session,client}=await connect(undefined,undefined,{},invoke=>async req=>{
+    if(req._===method)throw Object.assign(new Error('Too Many Requests: retry after 60'),{code:429})
+    const result=await invoke(req)
+    if(req._==='sendMessage' && method==='updateMessageSendFailed')
+      client.emit('update',{_:method,old_message_id:result.id,message:result,error:{code:400,message:'USER_PRIVACY_RESTRICTED'}})
+    return result
+  })
+  const directory=mkdtempSync(join(tmpdir(),'crm-errors-'))
+  const file=join(directory,'queue.sqlite')
+  const open=()=>openJobs(file,'operator',()=>session,()=>time)
+  let db=open()
+  const sql=new DatabaseSync(file)
+  t.after(async()=>{sql.close();await db.close();await session.close();rmSync(directory,{recursive:true,force:true})})
+  db.startRefill(['operator'],[{number:73,contacts:[{number:2887,telegram:'@pavel'}]}],73,'hello',null,{account:'operator'})
+  const id=db.summary().jobs[0].id
+  for(const stage of ['prepare','prepare','send','confirmation']){
+    await db.tick()
+    const row=sql.prepare('SELECT * FROM telegram_delivery_errors ORDER BY id DESC LIMIT 1').get()
+    assert.equal(row.account,'operator')
+    assert.equal(row.batch,73)
+    assert.equal(row.campaign_id,id)
+    assert.equal(row.peer,'pavel')
+    assert.equal(row.contact_number,2887)
+    assert.equal(row.stage,stage)
+    assert.equal(row.method,method)
+    assert.equal(row.occurred_at,time)
+    if(stage==='confirmation'){
+      assert.equal(row.message,'USER_PRIVACY_RESTRICTED')
+      assert.equal(row.code,'400')
+      break
+    }
+    assert.equal(row.code,'429')
+    assert.equal(row.message,'Too Many Requests: retry after 60')
+    assert.equal(row.retry_after_seconds,60)
+    assert.equal(db.summary().jobs[0].state,'paused')
+    await db.close()
+    db=open()
+    assert.equal(db.summary().accounts[0].waitUntil,time+60000)
+    time+=60001
+    method=({searchPublicChat:'getUser',getUser:'sendMessage',sendMessage:'updateMessageSendFailed'})[method]
+    db.control(73,'resume',undefined,id)
+  }
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM telegram_delivery_errors').get().n,4)
+  assert.equal(db.summary().jobs[0].skipped,1)
+})
+
+test('new batch and refill first messages do not fetch history until the operator opens the chat', async t => {
+  for (const refill of [false,true]) {
+    const {session,calls,client}=await connect(undefined,undefined,{},invoke=>async req=>{
+      const result=await invoke(req)
+      if (req._==='searchPublicChat') client.emit('update',{_:'updateUser',user:person(203,'Павел','pavel',false)})
+      return result
+    })
+    const listeners=client.listenerCount('update')
+    calls.length=0
+    const db=openJobs(':memory:','operator',()=>session)
+    t.after(async()=>{await db.close();await session.close()})
+    const list={number:55,contacts:[{telegram:'@pavel',instagram:'@ig_pavel'}]}
+    if (refill) db.startRefill(['operator'],[list],55,'hello',null,{account:'operator'})
+    else db.enqueue('operator',list,'hello','')
+    await db.tick()
+    assert.equal(db.summary().jobs[0].sent,1)
+    assert.deepEqual(calls.map(r=>r._),['searchPublicChat','sendMessage'])
+    assert.equal(client.listenerCount('update'),listeners)
+    const chat=()=>session.snapshot().dialogs.find(d=>d.id==='203')
+    assert.equal(chat().historyDeferred,true)
+    assert.equal(chat().messages.at(-1).text,'hello')
+    await Promise.all([session.loadDeferredHistory('203'),session.loadDeferredHistory('203')])
+    await session.loadDeferredHistory('203')
+    assert.equal(calls.filter(r=>r._==='getChatHistory').length,1)
+    assert.ok(!chat().historyDeferred)
+    assert.equal(chat().messages.at(-1).text,'hello')
+  }
+})
+
+test('first contact accepts cached people only by exact ID and handle and stops on lookup errors', async t=>{
+  let profile=person(203,'Павел','pavel',false)
+  let failure
+  const {session,client,calls}=await connect(undefined,undefined,{},invoke=>async req=>{
+    if (req._==='searchPublicChat' && failure) throw failure
+    const result=await invoke(req)
+    return req._==='getUser' ? profile : result
+  })
+  t.after(()=>session.close())
+  const prepare=(peer='pavel',id)=>session.prepare(peer,{},id,undefined,{deferHistory:true})
+  const listeners=client.listenerCount('update')
+  const invalid={code:'TEST_CHAT_INVALID'}
+  calls.length=0
+  await assert.rejects(prepare('channel'),invalid)
+  await assert.rejects(prepare('operator'),invalid)
+  await assert.rejects(prepare('pavel',204),invalid)
+  assert.deepEqual(calls.map(r=>r._),['searchPublicChat','searchPublicChat'])
+  for (profile of [person(203,'Павел','changed'), person(204,'Другой','pavel'),
+      {...person(203,'Бот','pavel'),type:{_:'userTypeBot'}}]) {
+    await assert.rejects(prepare(),invalid)
+  }
+  failure=Object.assign(new Error('FLOOD_WAIT_60'),{code:429})
+  await assert.rejects(prepare(),failure)
+  assert.equal(client.listenerCount('update'),listeners)
+  failure=undefined
+  profile=person(203,'Павел','pavel',false)
+  calls.length=0
+  assert.equal((await prepare()).id,203)
+  assert.deepEqual(calls.map(r=>r._),['searchPublicChat','getUser'])
+})
+
+test('first-contact checks local refusals and confirmed contacts across accounts without fetching history',async t=>{
+  for (const status of ['sent','declined']) {
+    const {session,calls}=await connect()
+    const db=openJobs(':memory:','operator',()=>session)
+    t.after(async()=>{await db.close();await session.close()})
+    db.addAccount('second')
+    if (status==='sent') db.recordFirst('second',203,999,'already sent')
+    else db.setChatStatus('second','203','declined')
+    db.enqueue('operator',{number:55,contacts:[{telegram:'@pavel'}]},'hello','')
+    await db.tick()
+    assert.equal(db.summary().jobs[0].skipped,1,status)
+    assert.ok(!calls.some(r=>['getChatHistory','sendMessage'].includes(r._)))
+  }
+})
+
+test('history errors on manual open keep the confirmed message and allow a retry', async t=>{
+  let failed=false
+  const {session,calls}=await connect(undefined,undefined,{},invoke=>async req=>{
+    if(req._==='getChatHistory' && !failed) {failed=true;throw Error('history not available')}
+    return invoke(req)
+  })
+  const db=openJobs(':memory:','operator',()=>session)
+  t.after(async()=>{await db.close();await session.close()})
+  db.enqueue('operator',{number:55,contacts:[{telegram:'@pavel'}]},'hello','')
+  await db.tick()
+  assert.equal(db.summary().jobs[0].sent,1)
+  assert.equal(failed,false)
+  await assert.rejects(session.loadDeferredHistory('203'),/history not available/)
+  assert.equal(session.activeDialog('203').snapshot().messages[0].text,'hello')
+  await session.loadDeferredHistory('203')
+  assert.equal(calls.filter(r=>r._==='sendMessage').length,1)
+  assert.ok(!session.snapshot().dialogs[0].historyDeferred)
 })

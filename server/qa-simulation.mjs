@@ -4,6 +4,7 @@ import { basename, extname, join } from 'node:path'
 import { inputError } from './telegram/jobs.mjs'
 import { saveAttachments, sendAttachmentGroups, validateAttachmentDraft } from './telegram/session.mjs'
 import { stageFolderLabels } from './telegram/stage-folders.mjs'
+import { sectionIssue, sections } from '../src/telegram/sections.mjs'
 import { readDraft } from '../src/telegram/text-links.mjs'
 
 export function openSimulation(directory, accounts) {
@@ -20,7 +21,7 @@ export function openSimulation(directory, accounts) {
 
   function session(config, savedDialogs, statuses, recordSent) {
     const card = accounts.find(row => row.account === config.account)
-    if (!card) throw inputError('Этого аккаунта нет в списке QA.')
+    if (!card) return { isReady: () => false, connectedDialogs: () => [], close() {} }
     const self = { id: card.id, name: card.name, avatarId: card.avatarId, status: { _: 'qaSimulation' } }
     function dialogs() {
       return savedDialogs().map(row => ({ id: row.chatId, profile: row.profile, peer: row.profile?.telegram || row.username || '' }))
@@ -35,14 +36,18 @@ export function openSimulation(directory, accounts) {
       const messages = new Map()
       for (const row of db.prepare('SELECT * FROM messages WHERE account=? ORDER BY id').all(card.account)) {
         const file = row.file && JSON.parse(row.file)
-        const media = file ? { id: row.id, view: file.photo ? 'image' : 'file', name: file.name } : undefined
-        const message = { id: row.id, date: row.date, outgoing: true, kind: file ? (file.photo ? 'photo' : 'other') : 'text',
+        const media = file && !file.sections ? { id: row.id, view: file.photo ? 'image' : 'file', name: file.name } : undefined
+        const message = { id: row.id, date: row.date, outgoing: true, kind: media ? (file.photo ? 'photo' : 'other') : 'text',
           label: file?.name || '', ...readDraft(row.draft), media, state: 'sent', albumId: row.album || undefined, replyToId: row.reply || undefined }
+        if (file?.sections) {
+          message.sections = sections(message.text)
+          message.photos = file.photos.map((_, i) => ({ id: i + 1 }))
+        }
         if (!messages.has(row.chat)) messages.set(row.chat, [])
         messages.get(row.chat).push(message)
       }
       return { phase: 'ready', localChatRemoval: true, self, expectedAccount: card.label, account: card.label, recipient: '', qrImage: '', error: '', messages: [],
-        stageFolders: stageFolderLabels.map(label => ({ label, id: null, ids: [], status: 'missing' })),
+        stageFolders: stageFolderLabels.map(label => ({ slot: label, label, id: null, ids: [], status: 'missing' })),
         dialogs: dialogs().map(row => ({ id: String(row.id), profile: row.profile, title: row.peer, recipient: row.peer,
           username: row.peer.replace(/^@/, ''), classification: classification.get(String(row.id)), archived: false, avatarId: 0,
           unreadCount: 0, lastReadInbox: 0, messages: messages.get(row.id) || [] })) }
@@ -56,7 +61,9 @@ export function openSimulation(directory, accounts) {
           recordSent(dialog.id, Number(result.lastInsertRowid), readDraft(draft).text)
         }
       }
-      if (attachments) {
+      if (attachments?.mode === 'interactive') {
+        append([{ sections: true, photos: attachments.files }], text)
+      } else if (attachments) {
         await sendAttachmentGroups(attachments.files, attachments.mode, (files, first) => append(files, first ? text : ''), beforeNextGroup)
       } else {
         append(photo ? [{ path: photo, name: basename(photo), photo: true }] : [], text)
@@ -77,19 +84,25 @@ export function openSimulation(directory, accounts) {
         const text = typeof body.text === 'string' ? body.text.trim() : ''
         const files = body.files ?? []
         const mode = body.attachmentMode ?? 'grouped'
-        validateAttachmentDraft(files, mode, text)
+        const interactive = mode === 'interactive'
+        validateAttachmentDraft(files, interactive ? 'grouped' : mode, text)
+        if (interactive) {
+          const issue = sectionIssue(readDraft(text).text, files.every(file => /^data:image\/(jpeg|png);base64,/.test(file?.data)))
+          if (issue) throw inputError(issue)
+        }
         if (!files.length && !readDraft(text).text.trim()) throw inputError('Введите сообщение.')
         const upload = files.length ? await saveAttachments(directory, files) : null
-        await deliver(dialog, text, '', upload && { files: upload.files, mode }, undefined, body.replyToId)
+        await deliver(dialog, text, '', (upload || interactive) && { files: upload?.files ?? [], mode }, undefined, body.replyToId)
       },
       media(chat, message, id) {
         if (chat === 'self' && message === 'avatar' && id === card.avatarId && id > 0) {
           return { path: join(directory, 'avatar-' + card.id + '-' + id + '.jpg'), media: { view: 'image', mime: 'image/jpeg', name: 'avatar.jpg' } }
         }
-        if (message !== id) return
-        const row = db.prepare('SELECT file FROM messages WHERE account=? AND chat=? AND id=?').get(card.account, chat, id)
+        const row = db.prepare('SELECT file FROM messages WHERE account=? AND chat=? AND id=?').get(card.account, chat, message)
         if (!row?.file) return
-        const file = JSON.parse(row.file)
+        const saved = JSON.parse(row.file)
+        const file = saved.sections ? saved.photos[id - 1] : (message === id ? saved : null)
+        if (!file) return
         const mime = file.photo ? (extname(file.path) === '.png' ? 'image/png' : 'image/jpeg') : 'application/octet-stream'
         return { path: file.path, media: { view: file.photo ? 'image' : 'file', mime, name: file.name } }
       },

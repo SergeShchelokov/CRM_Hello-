@@ -9,6 +9,43 @@ function fileMedia(file, info, mime, name, label) {
     width: info?.width, height: info?.height, name: name || label }
 }
 
+function plainRichText(item) {
+  if (!item) return ''
+  if (typeof item === 'string') return item
+  return item.texts?.map(plainRichText).join('') ?? item.alternative_text ?? plainRichText(item.text)
+}
+
+function describeRichMessage(message) {
+  const sections = []
+  const photos = []
+  function visit(blocks, title = '') {
+    for (const block of blocks ?? []) {
+      if (block._ === 'pageBlockPhoto') {
+        if (!block.has_spoiler && block.photo) {
+          const { media } = describeContent({ _: 'messagePhoto', photo: block.photo })
+          if (media) photos.push(media)
+        }
+      } else if (block.blocks) {
+        visit(block.blocks, plainRichText(block.header) || title)
+      } else {
+        const text = plainRichText(block.text)
+        if (text) sections.push({ title, text })
+      }
+    }
+  }
+  visit(message?.blocks)
+  if (message?.is_full === false || !sections.length) {
+    sections.push({ title: '', text: 'Полный текст доступен в Telegram.' })
+  }
+  const text = sections.map(s => s.title ? s.title + '\n' + s.text : s.text).join('\n\n')
+  return { text, label: 'Интерактивное сообщение', sections, photos }
+}
+
+export function messageText(content) {
+  if (content._ === 'messageRichMessage') return describeRichMessage(content.message).text
+  return content.text?.text ?? content.caption?.text ?? ''
+}
+
 export function describeContent(content) {
   const text = content.text?.text ?? content.caption?.text ?? ''
   let label = ''
@@ -16,6 +53,7 @@ export function describeContent(content) {
   let preview
   if (content.is_secret) return { text, label: 'Временное медиа · открыть в Telegram' }
   switch (content._) {
+    case 'messageRichMessage': return describeRichMessage(content.message)
     case 'messageText': break
     case 'messagePhoto': {
       label = 'Фото'

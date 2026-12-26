@@ -8,6 +8,126 @@ import { openJobs } from '../server/telegram/jobs.mjs'
 import { saveAttachments, validateAttachmentDraft } from '../server/telegram/session.mjs'
 
 function batch(number, ...names) { return { number,contacts:names.map(telegram => ({telegram})) } }
+test('CRM keeps past outreach out of New after a hidden dialog is opened again', async () => {
+  const work = openJobs(':memory:', 'operator', () => {})
+  try {
+    work.rememberContact('operator', 71)
+    work.recordFirst('operator', 71, 111, 'test')
+    work.forgetDialog('operator', 71)
+    assert.equal(work.chatStatuses('operator').has('71'), false)
+    work.rememberContact('operator', 71)
+    assert.equal(work.chatStatuses('operator').get('71').previousContact, true)
+    assert.equal(work.chatStatuses('other').has('71'), false)
+    work.rememberContact('operator', 72)
+    work.forgetDialog('operator', 72)
+    work.rememberContact('operator', 72)
+    assert.equal(work.chatStatuses('operator').get('72')?.previousContact, undefined)
+  } finally { await work.close() }
+})
+
+test('folder-only contacts block duplicate opens, while another account can reserve a free contact after release', async () => {
+  const sessions = new Map([['a',{ connectedDialogs: () => [{id:71,usernames:['New_Name']}] }]])
+  const work = openJobs(':memory:', 'a', () => {}, Date.now, sessions)
+  try {
+    assert.throws(() => work.reserveContact('b',71,'old_name'),/другом аккаунте/)
+    assert.throws(() => work.reserveContact('b',99,'@new_name'),/другом аккаунте/)
+    const first = work.reserveContact('a',72,'free')
+    assert.throws(() => work.reserveContact('b',72),/другом аккаунте/)
+    first.release()
+    work.reserveContact('b',72,'free').release()
+  } finally { await work.close() }
+})
+test('opening batches protects empty chats, aliases and Instagram across accounts, even during lookup', async () => {
+  const started = deferred(), resume = deferred()
+  const attached = []
+  const work = openJobs(':memory:', 'a', account => ({
+    connectedDialogs: () => [],
+    prepare: async (peer, profile, saved, reopen, options) => {
+      const id = peer === 'free' ? 72 : 71
+      options.beforeAttach(id)
+      if (account === 'a') { started.resolve(); await resume.promise }
+      attached.push([account, peer])
+      return { id }
+    },
+  }))
+  const source = {number:35, contacts:[{telegram:'@one', instagram:'@Author'}]}
+  const other = batch(36,'@ONE','two','renamed','free')
+  other.contacts[1].instagram = 'https://www.instagram.com/author/'
+  try {
+    work.addAccount('b')
+    work.assign('a',35,null)
+    work.assign('b',36,null)
+    const opening = work.openBatchChats('a',35,[source])
+    await started.promise
+    const expected = { chatIds:['72'], unavailable:0, duplicates:3 }
+    assert.deepEqual(await work.openBatchChats('b',36,[other]),expected)
+    resume.resolve()
+    await opening
+    assert.deepEqual(attached,[['b','free'],['a','one']])
+    assert.deepEqual(await work.openBatchChats('b',36,[other]),expected)
+    assert.throws(() => work.reserveContact('b',71),/другом аккаунте/)
+    work.recordAccountNotice('b',{kind:'warning',seconds:60})
+    const restricted = await work.openBatchChats('b',36,[other])
+    assert.equal(restricted.duplicates,2)
+    assert.deepEqual(restricted.drafts.map(d => d.peer), ['renamed','free'])
+    work.recordFirst('a',71,111,'test')
+    work.forgetDialog('a',71)
+    assert.throws(() => work.reserveContact('b',71),/другом аккаунте/)
+    assert.throws(() => work.reserveContact('b',99,'one'),/другом аккаунте/)
+    assert.throws(() => work.reserveContact('b',99,'other',{instagram:'@author'}),/другом аккаунте/)
+    assert.deepEqual(work.savedDialogs('a'),[])
+  } finally { resume.resolve(); await work.close() }
+})
+
+test('a renamed duplicate is skipped before attach and the next recipient can proceed', async () => {
+  const sent = []
+  let now = 1000
+  const work = openJobs(':memory:', 'a', () => ({
+    isReady: () => true,
+    prepare: async (peer, p, saved, reopen, options) => {
+      const id = peer === 'alias' ? 71 : 72
+      options.beforeAttach(id)
+      return {id}
+    },
+    sendFirst: async d => sent.push(d.id),
+  }), () => now)
+  try {
+    work.addAccount('b')
+    work.rememberContact('a',71)
+    work.assign('b',35,null)
+    work.startAssigned(work.summary().assignments,[batch(35,'alias','free')],'test','',1)
+    await work.tick()
+    now+=5000
+    await work.tick()
+    assert.deepEqual(sent,[72])
+    assert.equal(work.summary().jobs[0].skipped,1)
+    assert.deepEqual(work.savedDialogs('b').map(d=>d.chatId),[72])
+  } finally { await work.close() }
+})
+test('picker attributes confirmed chat sends to the source row and matching saved lists only', async () => {
+  const work = openJobs(':memory:', 'operator', () => ({
+    connectedDialogs: () => [], prepare: async () => ({ id: 71 }),
+  }))
+  try {
+    const row = { number: 1330, batch: 35, telegram: '@first_author' }
+    const source = { number: 35, contacts: [row] }
+    work.rememberBatches([source,
+      { number: -1, contacts: [{ ...row, telegram: '@FIRST_AUTHOR' }, { ...row, number: 1331 }] },
+      { number: -2, contacts: [{ ...row, number: 1331 }] },
+      { number: -3, contacts: [{ ...row, telegram: '@changed' }] },
+    ])
+    work.assign('operator', 35, null)
+    await work.openBatchChats('operator', 35, [source])
+    work.recordFirst('other', 71, 100, 'test')
+    assert.deepEqual(work.summary().directSentBatches, [])
+    work.recordFirst('operator', 71, 101, 'test')
+    const result = work.summary()
+    assert.deepEqual(new Set(result.directSentBatches), new Set([35, -1]))
+    assert.deepEqual(result.sentBatches, [])
+    assert.deepEqual(result.jobs, [])
+  } finally { await work.close() }
+})
+
 test('local copies show only the chosen sent targets and disappear when the chat is removed', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'crm-local-copies-'))
   const file = join(directory, 'queue.sqlite')
@@ -33,6 +153,34 @@ test('local copies show only the chosen sent targets and disappear when the chat
   }
 })
 
+test('daily count uses unique confirmed recipients and rolls over at midnight in Yekaterinburg', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-daily-count-'))
+  const file = join(dir, 'queue.sqlite')
+  let time = Date.parse('2026-12-10T18:59:59Z')
+  const jobs = openJobs(file, 'first', () => assert.fail('Daily count does not access Telegram'), () => time)
+  const fixture = new DatabaseSync(file)
+  try {
+    const addJob = fixture.prepare("INSERT INTO campaigns(id,batch,account,text,photo,state,created) VALUES (?,?,?,'','','paused',?)")
+    addJob.run(1, 35, 'first', time)
+    addJob.run(2, 36, 'second', time)
+    fixture.exec(`INSERT INTO targets(campaign_id,peer,profile,state,chat_id) VALUES
+      (1,'old_handle','{}','sent',101), (2,'new_handle','{}','sent',101),
+      (1,'no_id','{}','sent',NULL), (1,'pending','{}','pending',102),
+      (1,'skipped','{}','skipped',103), (2,'late','{}','uncertain',104)`)
+    assert.equal(jobs.summary().dailySent, 2)
+    time += 1000
+    assert.equal(jobs.summary().dailySent, 0)
+    jobs.control(36, 'sent', 'late', 2)
+    assert.equal(jobs.summary().dailySent, 1)
+    time += 24 * 60 * 60 * 1000
+    assert.equal(jobs.summary().dailySent, 0)
+  } finally {
+    fixture.close()
+    await jobs.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 function deferred() { let resolve; const promise=new Promise(r=>{resolve=r}); return {promise,resolve} }
 
 test('attachment drafts validate both modes and clean up partial uploads', async () => {
@@ -53,6 +201,50 @@ test('attachment drafts validate both modes and clean up partial uploads', async
     await assert.rejects(saveAttachments(directory,[document,{...document,data:'invalid'}]), {code:'TEST_INPUT'})
     assert.deepEqual(readdirSync(directory),[])
   } finally { rmdirSync(directory) }
+})
+
+test('opening a paused PDF uses its whole list, respects search limits and leaves the queue untouched', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-paused-chats-'))
+  const file = join(dir, 'queue.sqlite')
+  const prepared = []
+  const session = {
+    connectedDialogs: () => [{ id: 71, usernames: ['Existing'] }],
+    prepare: async peer => {
+      prepared.push(peer)
+      if (peer === 'limited') throw Object.assign(new Error('Too Many Requests: retry after 60'), { code: 429 })
+      return { id: 72 }
+    },
+    sendFirst: () => assert.fail('Opening chats must never send'),
+  }
+  let time = 10000
+  const jobs = openJobs(file, 'operator', () => session, () => time)
+  const fixture = new DatabaseSync(file)
+  try {
+    fixture.exec(`INSERT INTO campaigns(id,batch,account,text,photo,state,created)
+      VALUES(1,-4,'operator','do not send','','paused',1);
+      INSERT INTO targets(campaign_id,peer,profile,state) VALUES(1,'limited','{}','pending')`)
+    const list = batch(-4, '@existing', '@limited', '@other_name', '@OTHER_NAME')
+    list.contacts.push({ telegram: '@review', telegramEvidence: 'КАНАЛ', pdfSource: 'source.pdf', pdfStatus: 'только совпадение ника' })
+    jobs.recordAccountNotice('operator', { kind: 'warning', seconds: 60 })
+    const before = jobs.summary()
+    await assert.rejects(jobs.openBatchChats('other', -4, [list]), /Назначение/)
+    const expected = { chatIds: ['71'], unavailable: 0, drafts: [
+      { peer: 'limited', channel: false }, { peer: 'other_name', channel: false }, { peer: 'review', channel: true },
+    ] }
+    assert.deepEqual(await jobs.openBatchChats('operator', -4, [list]), expected)
+    assert.deepEqual(prepared, [])
+    assert.deepEqual(jobs.summary(), before)
+    time += 61000
+    const partial = await jobs.openBatchChats('operator', -4, [list])
+    assert.deepEqual(partial.drafts, expected.drafts)
+    assert.equal(prepared.at(-1), 'limited')
+    assert.deepEqual(jobs.summary().jobs, before.jobs)
+    assert.equal(fixture.prepare('SELECT state FROM targets').get().state, 'pending')
+  } finally {
+    fixture.close()
+    await jobs.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('opening an assigned batch persists its chats without creating a queue or sending', async () => {
@@ -95,8 +287,9 @@ test('opening an assigned batch persists its chats without creating a queue or s
     assert.deepEqual(db.assign('other', 36, null).map(row => ({ ...row })), [
       { account: 'operator', batch: 35 }, { account: 'other', batch: 36 },
     ])
-    assert.deepEqual(await db.openBatchChats('other', 36, [next]), { unavailable: 0, chatIds: ['72'] })
-    assert.deepEqual(db.savedDialogs('other').map(row => row.chatId), [72])
+    assert.deepEqual(await db.openBatchChats('other', 36, [next]), { unavailable: 0, duplicates: 1, chatIds: [] })
+    assert.deepEqual(db.savedDialogs('other'), [])
+    assert.equal(prepared.length, 5)
     await db.tick()
     assert.deepEqual(db.summary().jobs, [])
   } finally {
@@ -343,13 +536,13 @@ test('a completed mailing keeps its sent marker when assigned to another account
     store.assign('first', 35, null)
     const catalog = [batch(35, 'one', 'two')]
     store.startAssigned(store.summary().assignments, catalog, 'test', '', 2)
-    store.assign('second', 35, null)
+    assert.throws(() => store.assign('second', 35, null), /занята/)
     await store.tick()
     store.control(35, 'pause')
-    store.assign('third', 35, null)
+    assert.throws(() => store.assign('third', 35, null), /занята/)
     store.assign('second', 36, null)
     assert.equal(store.summary().jobs[0].sent, 1)
-    assert.throws(() => store.startAssigned(store.summary().assignments, catalog, 'another', '', 2), /текущую очередь/)
+    assert.throws(() => store.startAssigned(store.summary().assignments, catalog, 'another', '', 2), /отсутствует в каталоге/)
     store.control(35, 'resume')
     time += 5000
     await store.tick()
@@ -362,7 +555,7 @@ test('a completed mailing keeps its sent marker when assigned to another account
   } finally { await store.close() }
 })
 
-test('manual repeat of a delivered batch resends once per peer and resumes just its remaining recipients', async () => {
+test('manual repeat stays on the original account and resumes just its remaining recipients', async () => {
   const catalog = [batch(36, 'one', 'two', '@ONE')]
   const deliveries = []
   let time = 1000
@@ -388,14 +581,16 @@ test('manual repeat of a delivered batch resends once per peer and resumes just 
     work.assign('second', 36, null)
     await next()
     assert.equal(deliveries.length, 2)
+    assert.throws(start, /другом аккаунте/)
+    work.assign('first', 36, null)
     start()
     assert.throws(start, /изменился/)
     await next()
     work.control(36, 'stop')
-    work.assign('second', 36, null)
+    work.assign('first', 36, null)
     start()
     await next()
-    assert.deepEqual(deliveries, [['first','one'], ['first','two'], ['second','one'], ['second','two']])
+    assert.deepEqual(deliveries, [['first','one'], ['first','two'], ['first','one'], ['first','two']])
     assert.deepEqual(work.summary().jobs.map(job => [job.state,job.sent]), [['done',1],['stopped',1],['done',2]])
     work.assign('first', 36, null)
     start()
@@ -405,6 +600,41 @@ test('manual repeat of a delivered batch resends once per peer and resumes just 
     assert.equal(work.savedDialogs('first').length, 2)
     assert.deepEqual(work.summary().sentBatches, [36])
   } finally { await work.close() }
+})
+
+test('a saved batch can resume only the stopped source recipients and never starts on assignment', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-saved-batch-'))
+  const file = join(dir, 'queue.sqlite')
+  const delivered = []
+  let time = 1000
+  const session = () => ({ isReady: () => true,
+    prepare: async peer => ({ id: { one: 1, two: 2, three: 3 }[peer], peer }),
+    sendFirst: async dialog => { delivered.push(dialog.peer) },
+  })
+  const work = openJobs(file, 'first', session, () => time)
+  try {
+    const source = batch(35, 'one', 'two', 'three')
+    work.assign('first', 35, null)
+    work.startAssigned(work.summary().assignments, [source], 'message', '', 1)
+    await work.tick()
+    work.control(35, 'stop')
+    const raw = new DatabaseSync(file)
+    try {
+      raw.prepare('INSERT INTO saved_batches(number,name,source_batch,source_round,contacts) VALUES(-1,?,35,0,?)')
+        .run('Непопавшие в очередь', JSON.stringify(source.contacts.slice(1)))
+    } finally { raw.close() }
+    const catalog = [...work.savedBatches(), source]
+    assert.equal(catalog[0].contacts.length, 2)
+    assert.throws(() => work.assign('first', -12, null))
+    work.addAccount('second')
+    work.assign('second', -1, null)
+    await work.tick()
+    assert.deepEqual(delivered, ['one'])
+    work.startAssigned(work.summary().assignments, catalog, 'message', '', 1)
+    for (let i = 0; i < 2; i++) { time += 2000; await work.tick() }
+    assert.deepEqual(delivered, ['one', 'two', 'three'])
+    assert.equal(work.summary().jobs[0].state, 'done')
+  } finally { await work.close(); rmSync(dir, { recursive: true }) }
 })
 
 test('a run with no confirmed delivery leaves the batch available for another account', async () => {
@@ -537,7 +767,7 @@ test('stopping a paused batch advances the assigned queue and persists across re
   } finally { await work.close(); rmSync(file); rmdirSync(dir) }
 })
 
-test('a previously stopped batch can be reassigned, preserving deliveries and old chats', async () => {
+test('reassigning a stopped batch cannot transfer contacts already opened by another account', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'crm-reassign-'))
   const file = join(dir, 'queue.sqlite')
   const legacy = new DatabaseSync(file)
@@ -564,16 +794,11 @@ test('a previously stopped batch can be reassigned, preserving deliveries and ol
     const assignments = work.summary().assignments
     await work.tick()
     assert.deepEqual(sent, [])
-    work.startAssigned(assignments, [batch(35,'delivered','unknown','remaining')], 'new', '', 2)
-    const current = work.summary().jobs.find(row => row.state === 'running')
-    assert.equal(current.batch, 35)
-    assert.equal(current.total, 1)
-    assert.equal(current.sent, 0)
-    assert.throws(() => work.control(35, 'stop', undefined, 35), /изменился/)
+    assert.throws(() => work.startAssigned(assignments, [batch(35,'delivered','unknown','remaining')], 'new', '', 2), /другом аккаунте/)
     await work.tick()
-    assert.deepEqual(sent, [['second','remaining','new']])
+    assert.deepEqual(sent, [])
     assert.deepEqual(work.savedDialogs('first').map(row => row.chatId).sort(), [11,12,13])
-    assert.deepEqual(work.savedDialogs('second').map(row => row.chatId), [13])
+    assert.deepEqual(work.savedDialogs('second'), [])
     assert.deepEqual(work.summary().sentBatches, []) // The old unconfirmed recipient still counts.
     work.assign('first', 35, null)
   } finally { await work.close(); rmSync(file); rmdirSync(dir) }
